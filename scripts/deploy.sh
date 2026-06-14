@@ -50,6 +50,8 @@ require_command sudo
 INSTALL_USER="$(prompt "Install as user" "$(id -un)")"
 INSTALL_ROOT="$(prompt "Install root directory" "/opt/apps")"
 APP_PORT="$(prompt "Gunicorn localhost port" "$DEFAULT_PORT")"
+SUPABASE_URL="$(prompt "Supabase project URL" "")"
+SUPABASE_ANON_KEY="$(prompt "Supabase anon public key" "")"
 APP_DIR="$INSTALL_ROOT/$APP_NAME"
 RELEASE_DIR="$APP_DIR/current"
 INSTANCE_DIR="$APP_DIR/instance"
@@ -100,8 +102,20 @@ PY
 fi
 
 ENVIRONMENT_FILE="$APP_DIR/environment"
-if [[ ! -f "$ENVIRONMENT_FILE" ]]; then
-    sudo -u "$INSTALL_USER" sh -c "printf 'SECRET_KEY=%s\n' \"\$(cat '$SECRET_KEY_FILE')\" > '$ENVIRONMENT_FILE'"
+ENVIRONMENT_CONTENT="SECRET_KEY=$(sudo cat "$SECRET_KEY_FILE")
+SUPABASE_URL=$SUPABASE_URL
+SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
+if [[ -f "$ENVIRONMENT_FILE" ]]; then
+    if confirm "$ENVIRONMENT_FILE already exists. Replace it with current deployment values?"; then
+        printf '%s\n' "$ENVIRONMENT_CONTENT" | sudo tee "$ENVIRONMENT_FILE" >/dev/null
+        sudo chown "$INSTALL_USER":"$INSTALL_USER" "$ENVIRONMENT_FILE"
+        sudo chmod 600 "$ENVIRONMENT_FILE"
+    else
+        echo "Skipped $ENVIRONMENT_FILE"
+    fi
+else
+    printf '%s\n' "$ENVIRONMENT_CONTENT" | sudo tee "$ENVIRONMENT_FILE" >/dev/null
+    sudo chown "$INSTALL_USER":"$INSTALL_USER" "$ENVIRONMENT_FILE"
     sudo chmod 600 "$ENVIRONMENT_FILE"
 fi
 

@@ -1,5 +1,6 @@
 from flask import (Flask, render_template, request, redirect,
-                     url_for, flash, abort)
+                     url_for, flash, abort, session)
+from auth import AuthConfigError, SupabaseAuthService
 from models import get_db, init_db, log_audit, log_changes
 from datetime import datetime
 import os
@@ -12,6 +13,7 @@ app.config['SECRET_KEY'] = os.environ.get(
 )
 
 init_db(app)
+auth_service = SupabaseAuthService()
 
 
 class PrefixMiddleware:
@@ -85,7 +87,52 @@ def inject_constants():
         status_colors=STATUS_COLORS,
         priority_colors=PRIORITY_COLORS,
         category_map=CATEGORY_MAP,
+        current_user=session.get('user'),
     )
+
+
+@app.before_request
+def require_login():
+    allowed_endpoints = {'login', 'auth_callback', 'logout', 'static'}
+    if request.endpoint in allowed_endpoints:
+        return None
+    if session.get('user'):
+        return None
+    return redirect(url_for('login', next=request.full_path.rstrip('?')))
+
+
+@app.route('/login')
+def login():
+    next_url = request.args.get('next') or url_for('dashboard')
+    callback_url = url_for('auth_callback', next=next_url, _external=True)
+    try:
+        return redirect(auth_service.build_google_login_url(callback_url))
+    except AuthConfigError as exc:
+        flash(str(exc), 'danger')
+        return render_template('login.html'), 500
+
+
+@app.route('/auth/callback')
+def auth_callback():
+    code = request.args.get('code')
+    next_url = request.args.get('next') or url_for('dashboard')
+    if not code:
+        flash('Login failed. Please try again.', 'danger')
+        return redirect(url_for('login'))
+    try:
+        session['user'] = auth_service.exchange_code_for_user(code)
+    except AuthConfigError as exc:
+        flash(str(exc), 'danger')
+        return redirect(url_for('login'))
+    flash('Signed in successfully.', 'success')
+    return redirect(next_url)
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+    session.pop('user', None)
+    flash('Signed out successfully.', 'success')
+    return redirect(url_for('login'))
 
 
 @app.template_filter('currency')

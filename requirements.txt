@@ -1,3 +1,4 @@
 Flask>=3.1
 gunicorn>=23.0
 pytest>=8.0
+supabase>=2.0

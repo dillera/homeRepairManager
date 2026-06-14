@@ -26,6 +26,18 @@ def app(tmp_path):
 
 @pytest.fixture()
 def client(app):
+    test_client = app.test_client()
+    with test_client.session_transaction() as session:
+        session['user'] = {
+            'id': 'test-user-id',
+            'email': 'owner@example.com',
+            'name': 'Test Owner',
+        }
+    return test_client
+
+
+@pytest.fixture()
+def anonymous_client(app):
     return app.test_client()
 
 
