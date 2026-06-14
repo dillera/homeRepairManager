@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+{% block title %}{{ prop['name'] }} - HomeRepairManager{% endblock %}
+
+{% block content %}
+<!-- Property Header -->
+<div class="d-flex justify-content-between align-items-start mb-4">
+    <div>
+        <h2><i class="bi bi-house-door me-2"></i>{{ prop['name'] }}</h2>
+        <p class="text-muted mb-0">
+            <i class="bi bi-geo-alt me-1"></i>{{ prop['address'] }}
+            {% if prop['city'] %}, {{ prop['city'] }}{% endif %}
+            {% if prop['state'] %}, {{ prop['state'] }}{% endif %}
+            {% if prop['zip_code'] %} {{ prop['zip_code'] }}{% endif %}
+        </p>
+    </div>
+    <div class="d-flex gap-2">
+        <a href="{{ url_for('project_create', property_id=prop['id']) }}" class="btn btn-primary">
+            <i class="bi bi-plus-circle me-1"></i>New Project
+        </a>
+        <a href="{{ url_for('property_edit', id=prop['id']) }}" class="btn btn-outline-secondary">
+            <i class="bi bi-pencil me-1"></i>Edit
+        </a>
+        <form method="POST" action="{{ url_for('property_delete', id=prop['id']) }}" class="d-inline"
+              data-confirm="Delete this property and all its projects? This cannot be undone.">
+            <button type="submit" class="btn btn-outline-danger">
+                <i class="bi bi-trash me-1"></i>Delete
+            </button>
+        </form>
+    </div>
+</div>
+
+{% if prop['notes'] %}
+<div class="card shadow-sm mb-4">
+    <div class="card-body">
+        <i class="bi bi-journal-text me-1"></i> {{ prop['notes'] }}
+    </div>
+</div>
+{% endif %}
+
+<!-- Summary Stats -->
+<div class="row g-3 mb-4">
+    <div class="col-4 col-md-2">
+        <div class="card text-center shadow-sm">
+            <div class="card-body py-2">
+                <h4 class="mb-0">{{ projects | length }}</h4>
+                <small class="text-muted">Total</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-4 col-md-2">
+        <div class="card text-center shadow-sm">
+            <div class="card-body py-2">
+                <h4 class="mb-0 text-primary">{{ projects | selectattr('status', 'equalto', 'in_progress') | list | length }}</h4>
+                <small class="text-muted">Active</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-4 col-md-2">
+        <div class="card text-center shadow-sm">
+            <div class="card-body py-2">
+                <h4 class="mb-0 text-success">{{ projects | selectattr('status', 'equalto', 'completed') | list | length }}</h4>
+                <small class="text-muted">Done</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-12 col-md-3">
+        <div class="card text-center shadow-sm">
+            <div class="card-body py-2">
+                <h4 class="mb-0">{{ total_spend | currency }}</h4>
+                <small class="text-muted">Total Spend</small>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Tabs: Projects / History -->
+<ul class="nav nav-tabs" role="tablist">
+    <li class="nav-item">
+        <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#projects-tab">
+            <i class="bi bi-kanban me-1"></i>Projects ({{ projects | length }})
+        </button>
+    </li>
+    <li class="nav-item">
+        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#history-tab">
+            <i class="bi bi-clock-history me-1"></i>History ({{ audit | length }})
+        </button>
+    </li>
+</ul>
+
+<div class="tab-content mt-3">
+    <!-- Projects Tab -->
+    <div class="tab-pane fade show active" id="projects-tab">
+        {% if projects %}
+        <div class="row g-3">
+            {% for p in projects %}
+            <div class="col-md-6">
+                <div class="card shadow-sm h-100 border-start border-4"
+                     style="border-left-color: {{ priority_colors[p['priority']] }} !important;">
+                    <div class="card-body">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <h6 class="mb-0">
+                                <a href="{{ url_for('project_detail', id=p['id']) }}" class="text-decoration-none">
+                                    <i class="bi {{ category_map[p['category']][1] }} me-1"></i>
+                                    {{ p['title'] }}
+                                </a>
+                            </h6>
+                            <span class="badge bg-{{ status_colors[p['status']] }}">
+                                {{ p['status'] | status_label }}
+                            </span>
+                        </div>
+                        <div class="small text-muted mb-2">
+                            <span class="me-2"><i class="bi bi-tag me-1"></i>{{ category_map[p['category']][0] }}</span>
+                            {% if p['vendor_name'] %}
+                            <span class="me-2"><i class="bi bi-person me-1"></i>{{ p['vendor_name'] }}</span>
+                            {% endif %}
+                        </div>
+                        <div class="d-flex justify-content-between align-items-center">
+                            <small class="text-muted">
+                                {% if p['date_start'] %}{{ p['date_start'] | pretty_date }}{% endif %}
+                                {% if p['date_start'] and p['date_end'] %} &mdash; {% endif %}
+                                {% if p['date_end'] %}{{ p['date_end'] | pretty_date }}{% endif %}
+                            </small>
+                            {% if p['cost'] %}
+                            <span class="fw-bold">{{ p['cost'] | currency }}</span>
+                            {% endif %}
+                        </div>
+                    </div>
+                    {% if p['status'] == 'planned' or p['status'] == 'in_progress' %}
+                    <div class="card-footer bg-transparent">
+                        {% if p['status'] == 'planned' %}
+                        <form method="POST" action="{{ url_for('project_status_update', id=p['id']) }}" class="d-inline">
+                            <input type="hidden" name="status" value="in_progress">
+                            <button type="submit" class="btn btn-sm btn-outline-primary">
+                                <i class="bi bi-play me-1"></i>Start Work
+                            </button>
+                        </form>
+                        {% elif p['status'] == 'in_progress' %}
+                        <form method="POST" action="{{ url_for('project_status_update', id=p['id']) }}" class="d-inline">
+                            <input type="hidden" name="status" value="completed">
+                            <button type="submit" class="btn btn-sm btn-outline-success">
+                                <i class="bi bi-check-lg me-1"></i>Mark Complete
+                            </button>
+                        </form>
+                        {% endif %}
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="text-center py-4 text-muted">
+            <i class="bi bi-clipboard-plus fs-1"></i>
+            <p class="mt-2">No projects for this property yet.</p>
+            <a href="{{ url_for('project_create', property_id=prop['id']) }}" class="btn btn-primary btn-sm">
+                <i class="bi bi-plus-circle me-1"></i>Add First Project
+            </a>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- History Tab -->
+    <div class="tab-pane fade" id="history-tab">
+        {% if audit %}
+        <div class="list-group">
+            {% for entry in audit %}
+            <div class="list-group-item">
+                <div class="d-flex justify-content-between">
+                    <div>
+                        <span class="badge bg-light text-dark me-1">{{ entry['entity_type'] }}</span>
+                        <span class="badge bg-light text-dark me-1">{{ entry['action'] }}</span>
+                        {{ entry['summary'] or '' }}
+                    </div>
+                    <small class="text-muted">{{ entry['timestamp'] | pretty_datetime }}</small>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="text-center py-4 text-muted">
+            <p>No history yet.</p>
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

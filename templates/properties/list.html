@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Properties - HomeRepairManager{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h2><i class="bi bi-houses me-2"></i>Properties</h2>
+    <a href="{{ url_for('property_create') }}" class="btn btn-primary">
+        <i class="bi bi-house-add me-1"></i>Add Property
+    </a>
+</div>
+
+{% if properties %}
+<div class="row g-3">
+    {% for prop in properties %}
+    <div class="col-md-6 col-lg-4">
+        <div class="card shadow-sm h-100 property-card">
+            <div class="card-body">
+                <h5 class="card-title">
+                    <a href="{{ url_for('property_detail', id=prop['id']) }}" class="text-decoration-none">
+                        <i class="bi bi-house-door me-1"></i>{{ prop['name'] }}
+                    </a>
+                </h5>
+                <p class="text-muted mb-2">
+                    <i class="bi bi-geo-alt me-1"></i>{{ prop['address'] }}
+                    {% if prop['city'] %}, {{ prop['city'] }}{% endif %}
+                    {% if prop['state'] %}, {{ prop['state'] }}{% endif %}
+                    {% if prop['zip_code'] %} {{ prop['zip_code'] }}{% endif %}
+                </p>
+                <div class="d-flex gap-3 text-muted small">
+                    <span><i class="bi bi-kanban me-1"></i>{{ prop['project_count'] }} projects</span>
+                    {% if prop['active_count'] %}
+                    <span class="text-primary"><i class="bi bi-lightning me-1"></i>{{ prop['active_count'] }} active</span>
+                    {% endif %}
+                    <span><i class="bi bi-currency-dollar me-1"></i>{{ prop['total_spend'] | currency }}</span>
+                </div>
+            </div>
+            <div class="card-footer bg-transparent">
+                <a href="{{ url_for('property_detail', id=prop['id']) }}" class="btn btn-sm btn-outline-primary">
+                    View Details
+                </a>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<div class="text-center py-5">
+    <i class="bi bi-houses display-1 text-muted"></i>
+    <h4 class="mt-3 text-muted">No properties yet</h4>
+    <p class="text-muted">Add your first property to start tracking repairs and maintenance.</p>
+    <a href="{{ url_for('property_create') }}" class="btn btn-primary">
+        <i class="bi bi-house-add me-1"></i>Add Your First Property
+    </a>
+</div>
+{% endif %}
+{% endblock %}

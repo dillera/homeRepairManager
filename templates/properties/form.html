@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit' if prop and prop['id'] is defined else 'New' }} Property - HomeRepairManager{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h2 class="mb-4">
+            <i class="bi bi-{{ 'pencil' if prop and prop['id'] is defined else 'house-add' }} me-2"></i>
+            {{ 'Edit' if prop and prop['id'] is defined else 'New' }} Property
+        </h2>
+
+        <div class="card shadow-sm">
+            <div class="card-body">
+                <form method="POST">
+                    <div class="mb-3">
+                        <label for="name" class="form-label">Property Name <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="name" name="name"
+                               value="{{ prop['name'] if prop else '' }}" required
+                               placeholder="e.g. Lake House, Main Residence">
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="address" class="form-label">Address <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="address" name="address"
+                               value="{{ prop['address'] if prop else '' }}" required
+                               placeholder="123 Main Street">
+                    </div>
+
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-5">
+                            <label for="city" class="form-label">City</label>
+                            <input type="text" class="form-control" id="city" name="city"
+                                   value="{{ prop['city'] if prop else '' }}">
+                        </div>
+                        <div class="col-md-4">
+                            <label for="state" class="form-label">State</label>
+                            <input type="text" class="form-control" id="state" name="state"
+                                   value="{{ prop['state'] if prop else '' }}" maxlength="2"
+                                   placeholder="CA">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="zip_code" class="form-label">ZIP Code</label>
+                            <input type="text" class="form-control" id="zip_code" name="zip_code"
+                                   value="{{ prop['zip_code'] if prop else '' }}">
+                        </div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="notes" class="form-label">Notes</label>
+                        <textarea class="form-control" id="notes" name="notes" rows="3"
+                                  placeholder="Any additional notes about the property...">{{ prop['notes'] if prop else '' }}</textarea>
+                    </div>
+
+                    <div class="d-flex gap-2">
+                        <button type="submit" class="btn btn-primary">
+                            <i class="bi bi-check-lg me-1"></i>
+                            {{ 'Update' if prop and prop['id'] is defined else 'Create' }} Property
+                        </button>
+                        <a href="{{ url_for('property_detail', id=prop['id']) if prop and prop['id'] is defined else url_for('property_list') }}"
+                           class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

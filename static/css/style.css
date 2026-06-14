@@ -1,0 +1,111 @@
+/* HomeRepairManager - Custom Styles */
+
+body {
+    background-color: #f8f9fa;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+}
+
+main {
+    flex: 1;
+}
+
+/* Navbar */
+.navbar-brand {
+    font-size: 1.25rem;
+    letter-spacing: -0.5px;
+}
+
+/* Cards */
+.card {
+    border: none;
+    border-radius: 0.5rem;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.property-card:hover,
+.card.shadow-sm:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.1) !important;
+}
+
+/* Status badges */
+.badge {
+    font-weight: 500;
+    letter-spacing: 0.02em;
+}
+
+/* List group items */
+.list-group-item-action:hover {
+    background-color: #f8f9fa;
+}
+
+/* Priority border on project cards */
+.border-start.border-4 {
+    border-left-width: 4px !important;
+}
+
+/* Stat cards on dashboard */
+.card.text-white .card-body {
+    padding: 1rem;
+}
+
+.card.text-white h3 {
+    font-size: 1.75rem;
+    font-weight: 700;
+}
+
+/* Form styling */
+.form-label {
+    font-weight: 500;
+    font-size: 0.875rem;
+}
+
+/* Table */
+.table th {
+    font-weight: 600;
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #6c757d;
+}
+
+/* Nav tabs */
+.nav-tabs .nav-link {
+    color: #6c757d;
+    font-weight: 500;
+}
+
+.nav-tabs .nav-link.active {
+    font-weight: 600;
+}
+
+/* Empty states */
+.display-1.text-muted {
+    opacity: 0.3;
+}
+
+/* Breadcrumb */
+.breadcrumb {
+    background: none;
+    padding: 0;
+    margin: 0;
+    font-size: 0.875rem;
+}
+
+/* Footer */
+footer {
+    font-size: 0.8rem;
+}
+
+/* Responsive tweaks */
+@media (max-width: 768px) {
+    .card.text-white h3 {
+        font-size: 1.25rem;
+    }
+
+    h2 {
+        font-size: 1.5rem;
+    }
+}

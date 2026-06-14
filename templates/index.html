@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}Dashboard - HomeRepairManager{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h2><i class="bi bi-speedometer2 me-2"></i>Dashboard</h2>
+</div>
+
+<!-- Stats Cards -->
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="card text-white bg-primary shadow-sm h-100">
+            <div class="card-body text-center">
+                <i class="bi bi-houses fs-2"></i>
+                <h3 class="mt-2 mb-0">{{ stats.properties }}</h3>
+                <small>Properties</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card text-white bg-info shadow-sm h-100">
+            <div class="card-body text-center">
+                <i class="bi bi-gear-wide-connected fs-2"></i>
+                <h3 class="mt-2 mb-0">{{ stats.active }}</h3>
+                <small>Active Projects</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card text-white bg-success shadow-sm h-100">
+            <div class="card-body text-center">
+                <i class="bi bi-check-circle fs-2"></i>
+                <h3 class="mt-2 mb-0">{{ stats.completed }}</h3>
+                <small>Completed</small>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card text-white bg-warning shadow-sm h-100">
+            <div class="card-body text-center">
+                <i class="bi bi-currency-dollar fs-2"></i>
+                <h3 class="mt-2 mb-0">{{ stats.total_spend | currency }}</h3>
+                <small>Total Spend</small>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <!-- Active Projects -->
+    <div class="col-lg-7">
+        <div class="card shadow-sm">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <h5 class="mb-0"><i class="bi bi-lightning me-2"></i>Active Projects</h5>
+                <a href="{{ url_for('project_list', status='in_progress') }}" class="btn btn-sm btn-outline-primary">View All</a>
+            </div>
+            <div class="card-body p-0">
+                {% if active_projects %}
+                <div class="list-group list-group-flush">
+                    {% for p in active_projects %}
+                    <a href="{{ url_for('project_detail', id=p['id']) }}"
+                       class="list-group-item list-group-item-action border-start border-4"
+                       style="border-left-color: {{ priority_colors[p['priority']] }} !important;">
+                        <div class="d-flex justify-content-between align-items-start">
+                            <div>
+                                <h6 class="mb-1">
+                                    <i class="bi {{ category_map[p['category']][1] }} me-1 text-muted"></i>
+                                    {{ p['title'] }}
+                                </h6>
+                                <small class="text-muted">
+                                    {{ p['property_name'] }}
+                                    {% if p['vendor_name'] %}&middot; {{ p['vendor_name'] }}{% endif %}
+                                </small>
+                            </div>
+                            <div class="text-end">
+                                {% if p['cost'] %}
+                                <span class="fw-bold">{{ p['cost'] | currency }}</span><br>
+                                {% endif %}
+                                <span class="badge bg-{{ status_colors[p['status']] }}">
+                                    {{ p['status'] | status_label }}
+                                </span>
+                            </div>
+                        </div>
+                    </a>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <div class="text-center py-4 text-muted">
+                    <i class="bi bi-check-all fs-1"></i>
+                    <p class="mt-2 mb-0">No active projects. Everything is up to date!</p>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Recent Activity -->
+    <div class="col-lg-5">
+        <div class="card shadow-sm">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <h5 class="mb-0"><i class="bi bi-clock-history me-2"></i>Recent Activity</h5>
+                <a href="{{ url_for('audit_log_view') }}" class="btn btn-sm btn-outline-secondary">View All</a>
+            </div>
+            <div class="card-body p-0">
+                {% if recent_audit %}
+                <div class="list-group list-group-flush">
+                    {% for entry in recent_audit %}
+                    <div class="list-group-item">
+                        <small class="text-muted d-block">{{ entry['timestamp'] | pretty_datetime }}</small>
+                        <span class="badge bg-light text-dark me-1">{{ entry['entity_type'] }}</span>
+                        {{ entry['summary'] or entry['action'] }}
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <div class="text-center py-4 text-muted">
+                    <i class="bi bi-journal fs-1"></i>
+                    <p class="mt-2 mb-0">No activity yet. Start by adding a property!</p>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Quick Actions -->
+<div class="row g-3 mt-3">
+    <div class="col-12">
+        <div class="card shadow-sm">
+            <div class="card-body text-center py-3">
+                <a href="{{ url_for('property_create') }}" class="btn btn-primary me-2">
+                    <i class="bi bi-house-add me-1"></i>Add Property
+                </a>
+                <a href="{{ url_for('vendor_create') }}" class="btn btn-outline-primary me-2">
+                    <i class="bi bi-person-plus me-1"></i>Add Vendor
+                </a>
+                <a href="{{ url_for('project_create') }}" class="btn btn-outline-primary">
+                    <i class="bi bi-plus-circle me-1"></i>New Project
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
