@@ -2,11 +2,42 @@ from flask import (Flask, render_template, request, redirect,
                      url_for, flash, abort)
 from models import get_db, init_db, log_audit, log_changes
 from datetime import datetime
+import os
 
-app = Flask(__name__)
-app.config['SECRET_KEY'] = 'dev-secret-change-in-production'
+INSTANCE_PATH = os.environ.get('FLASK_INSTANCE_PATH')
+app = Flask(__name__, instance_path=INSTANCE_PATH) if INSTANCE_PATH else Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get(
+    'SECRET_KEY',
+    'dev-secret-change-in-production'
+)
 
 init_db(app)
+
+
+class PrefixMiddleware:
+    def __init__(self, app, prefix):
+        self.app = app
+        self.prefix = prefix.rstrip('/')
+
+    def __call__(self, environ, start_response):
+        path_info = environ.get('PATH_INFO', '')
+        if path_info == self.prefix:
+            environ['SCRIPT_NAME'] = self.prefix
+            environ['PATH_INFO'] = '/'
+            return self.app(environ, start_response)
+        if path_info.startswith(f'{self.prefix}/'):
+            environ['SCRIPT_NAME'] = self.prefix
+            environ['PATH_INFO'] = path_info[len(self.prefix):]
+            return self.app(environ, start_response)
+
+        start_response('404 Not Found', [('Content-Type', 'text/plain')])
+        return [b'Not Found']
+
+
+APPLICATION_ROOT = os.environ.get('APPLICATION_ROOT', '').strip()
+if APPLICATION_ROOT and APPLICATION_ROOT != '/':
+    app.config['APPLICATION_ROOT'] = APPLICATION_ROOT.rstrip('/')
+    app.wsgi_app = PrefixMiddleware(app.wsgi_app, app.config['APPLICATION_ROOT'])
 
 # --- Constants ---
 
