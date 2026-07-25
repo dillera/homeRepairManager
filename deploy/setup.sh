@@ -239,13 +239,22 @@ as_user() {
     fi
 }
 
-# The account that owns the checkout runs the service. Running the app as root
-# is never right, so fall back to whoever owns the enclosing directory.
+# The account that owns the checkout runs the service.
 SERVICE_USER="$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo root)"
 if [[ "$SERVICE_USER" == root ]]; then
-    warn "The checkout is owned by root. Cloning as your normal user is preferred."
-    SERVICE_USER="$(prompt 'Service user (will be created if missing)' "$(enclosing_owner)")"
-    if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+    CANDIDATE="$(enclosing_owner)"
+    if [[ "$CANDIDATE" != "$APP_NAME" ]]; then
+        warn "The checkout is owned by root."
+        SERVICE_USER="$(prompt 'Run the service as which user' "$CANDIDATE")"
+    else
+        # /root is mode 700, so a checkout below it is unreadable to any
+        # unprivileged account no matter who owns the files. Running as root is
+        # then the only option that works from this location.
+        warn "$REPO_DIR sits under a directory only root can traverse."
+        warn "An unprivileged service account could not read it from here."
+        SERVICE_USER="$(prompt 'Run the service as which user (root to accept)' root)"
+    fi
+    if [[ "$SERVICE_USER" != root ]] && ! id "$SERVICE_USER" >/dev/null 2>&1; then
         NOLOGIN="$(command -v nologin || echo /usr/sbin/nologin)"
         info "Creating system user $SERVICE_USER"
         useradd --system --no-create-home --shell "$NOLOGIN" "$SERVICE_USER"
@@ -254,12 +263,13 @@ else
     info "Service will run as $SERVICE_USER (owner of the checkout)."
 fi
 
-# A home directory is often mode 700, so a service account that is not its
-# owner cannot traverse into the checkout. Fail here with a fix rather than
-# leaving systemd to report a bare permission error later.
-if ! as_user "$SERVICE_USER" test -r "$REPO_DIR/app.py" 2>/dev/null; then
+if [[ "$SERVICE_USER" == root ]]; then
+    warn "Running as root. Whatever the app can be induced to do, it does with"
+    warn "full privileges. Move the checkout outside /root to avoid that."
+elif ! as_user "$SERVICE_USER" test -r "$REPO_DIR/app.py" 2>/dev/null; then
+    # Fail here with the fix rather than leaving systemd to report a bare
+    # permission error after everything else is installed.
     die "$SERVICE_USER cannot read $REPO_DIR/app.py.
-  The checkout most likely sits in another user's home directory.
   Either re-clone it as $SERVICE_USER, or hand it over:
       chown -R $SERVICE_USER $REPO_DIR
   and make sure every parent directory is traversable by $SERVICE_USER."
