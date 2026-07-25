@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+#
+# SUPERSEDED by deploy/setup.sh. See INSTALL.md.
+#
+# This copies the code to /opt/apps and leaves you to wire the nginx snippet
+# into a vhost by hand. It also writes settings to instance/environment, which
+# the app no longer reads -- .env is the file now -- so a deployment made with
+# this script will not pick up its own configuration.
+#
+# Kept only for reference. Do not use it for a new install.
 set -euo pipefail
 
 APP_NAME="homerepair"
