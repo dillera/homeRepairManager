@@ -2,11 +2,15 @@
 #
 # In-place server setup for HomeRepairManager.
 #
-# Run as root from a git checkout on the target Linux server:
+# Clone as your normal user, then run this as root from inside the checkout:
 #
-#     git clone https://github.com/dillera/homeRepairManager.git /opt/homeRepairManager
-#     cd /opt/homeRepairManager
+#     git clone https://github.com/dillera/homeRepairManager.git ~/homeRepairManager
+#     cd ~/homeRepairManager
 #     sudo ./deploy/setup.sh
+#
+# Cloning as yourself matters: the service runs as the account that owns the
+# checkout, which is what lets it read a home directory that is not
+# world-readable. Do not clone with sudo.
 #
 # The app is served from the checkout it finds itself in. The script picks a
 # free localhost port, proxies a subpath of an existing nginx vhost to it, and
@@ -210,11 +214,37 @@ URL_PREFIX="/${URL_PREFIX#/}"
 URL_PREFIX="${URL_PREFIX%/}"
 [[ -n "$URL_PREFIX" ]] || die "A subpath is required, for example /$APP_NAME."
 
+# Walk up from the checkout for the first non-root owner. For a clone under
+# /home/alice this finds alice even when the checkout itself ended up
+# root-owned, which is the right service account either way.
+enclosing_owner() {
+    local dir="$REPO_DIR" owner
+    while [[ "$dir" != / ]]; do
+        owner="$(stat -c '%U' "$dir" 2>/dev/null || echo root)"
+        if [[ "$owner" != root ]]; then
+            printf '%s\n' "$owner"
+            return
+        fi
+        dir="$(dirname "$dir")"
+    done
+    printf '%s\n' "$APP_NAME"
+}
+
+as_user() {
+    local user="$1"; shift
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- "$@"
+    else
+        sudo -u "$user" -- "$@"
+    fi
+}
+
 # The account that owns the checkout runs the service. Running the app as root
-# is never right, so fall back to a dedicated system user.
+# is never right, so fall back to whoever owns the enclosing directory.
 SERVICE_USER="$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo root)"
 if [[ "$SERVICE_USER" == root ]]; then
-    SERVICE_USER="$(prompt 'Service user (will be created if missing)' "$APP_NAME")"
+    warn "The checkout is owned by root. Cloning as your normal user is preferred."
+    SERVICE_USER="$(prompt 'Service user (will be created if missing)' "$(enclosing_owner)")"
     if ! id "$SERVICE_USER" >/dev/null 2>&1; then
         NOLOGIN="$(command -v nologin || echo /usr/sbin/nologin)"
         info "Creating system user $SERVICE_USER"
@@ -222,6 +252,17 @@ if [[ "$SERVICE_USER" == root ]]; then
     fi
 else
     info "Service will run as $SERVICE_USER (owner of the checkout)."
+fi
+
+# A home directory is often mode 700, so a service account that is not its
+# owner cannot traverse into the checkout. Fail here with a fix rather than
+# leaving systemd to report a bare permission error later.
+if ! as_user "$SERVICE_USER" test -r "$REPO_DIR/app.py" 2>/dev/null; then
+    die "$SERVICE_USER cannot read $REPO_DIR/app.py.
+  The checkout most likely sits in another user's home directory.
+  Either re-clone it as $SERVICE_USER, or hand it over:
+      chown -R $SERVICE_USER $REPO_DIR
+  and make sure every parent directory is traversable by $SERVICE_USER."
 fi
 
 # --- Choose the vhost to mount under ---------------------------------------
@@ -318,8 +359,15 @@ systemctl daemon-reload
 systemctl enable "$SERVICE_NAME" >/dev/null
 systemctl restart "$SERVICE_NAME"
 sleep 2
-systemctl is-active --quiet "$SERVICE_NAME" \
-    || die "Service failed to start. Check: journalctl -u $SERVICE_NAME -n 50"
+if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    # Running out of a home directory is the usual trigger for this.
+    if [[ "$(getenforce 2>/dev/null || true)" == Enforcing ]]; then
+        warn "SELinux is enforcing and the checkout is at $REPO_DIR."
+        warn "Home directories carry a label systemd services may not execute."
+        warn "Check with: ausearch -m avc -ts recent"
+    fi
+    die "Service failed to start. Check: journalctl -u $SERVICE_NAME -n 50"
+fi
 info "Service is running and enabled at boot."
 
 # --- nginx -----------------------------------------------------------------

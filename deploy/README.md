@@ -5,10 +5,12 @@ run out of. The app is served in place — there is no copy step, so updating is
 `git pull` followed by a service restart.
 
 ```bash
-sudo git clone https://github.com/dillera/homeRepairManager.git /opt/homeRepairManager
-cd /opt/homeRepairManager
+git clone https://github.com/dillera/homeRepairManager.git ~/homeRepairManager
+cd ~/homeRepairManager
 sudo ./deploy/setup.sh
 ```
+
+Clone as your normal user. Only the setup script itself needs root.
 
 ## What it does
 
@@ -44,11 +46,24 @@ than re-prompted, and every file that gets replaced is copied to
 `<file>.bak.<timestamp>` first. If `nginx -t` rejects the result, the vhost is
 restored from that backup and the script stops.
 
-## Service user
+## Running from a home directory
 
-The service runs as the account that owns the checkout. If that is root, the
-script offers to create a dedicated `homerepair` system user instead — the app
-should never run as root.
+This is the expected layout, and the reason the clone should not be done with
+`sudo`. The service runs as the account that owns the checkout, so a home
+directory with the common `700` mode still works — the app is reading its
+owner's own files.
+
+nginx never reads the checkout. It proxies every request, static files
+included, so it needs no access to your home directory at all.
+
+If the checkout ends up root-owned, the script warns and offers a service user,
+defaulting to the owner of the enclosing home directory. It then verifies that
+the chosen account can actually read `app.py` and stops with the fix if it
+cannot, rather than leaving systemd to fail with a bare permission error.
+
+On SELinux systems, files under `/home` carry a label that a systemd service may
+not be permitted to execute. If the service fails to start while SELinux is
+enforcing, the script points you at `ausearch -m avc -ts recent`.
 
 ## Tunables
 
@@ -78,7 +93,7 @@ journalctl -u homerepair -f
 To update:
 
 ```bash
-cd /opt/homeRepairManager && sudo git pull && sudo systemctl restart homerepair
+cd ~/homeRepairManager && git pull && sudo systemctl restart homerepair
 ```
 
 Re-run `sudo ./deploy/setup.sh` only when the port, subpath, or vhost needs to

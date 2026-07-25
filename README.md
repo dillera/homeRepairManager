@@ -90,10 +90,14 @@ SESSION_COOKIE_SECURE=1
 Clone onto the server and run the setup script as root from the checkout:
 
 ```bash
-sudo git clone https://github.com/dillera/homeRepairManager.git /opt/homeRepairManager
-cd /opt/homeRepairManager
+git clone https://github.com/dillera/homeRepairManager.git ~/homeRepairManager
+cd ~/homeRepairManager
 sudo ./deploy/setup.sh
 ```
+
+Clone as your normal user, not with `sudo`. The service runs as whoever owns
+the checkout, which is what lets it read a home directory that is not
+world-readable.
 
 It finds a free localhost port, mounts the app on a subpath of an existing nginx
 vhost, and installs a systemd unit that survives reboots. `./deploy/setup.sh
