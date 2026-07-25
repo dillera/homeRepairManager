@@ -1,7 +1,8 @@
 from flask import (Flask, render_template, request, redirect,
                      url_for, flash, abort, session, g)
 from werkzeug.middleware.proxy_fix import ProxyFix
-from auth import AuthConfigError, SupabaseAuthService
+from auth import (AuthConfigError, AuthExchangeError, SupabaseAuthService,
+                  generate_code_verifier)
 from models import (claim_unowned_rows, ensure_user, get_db, init_db,
                     log_audit, log_changes, record_login)
 from datetime import datetime
@@ -209,29 +210,55 @@ def require_login():
     return redirect(url_for('login', next=request.full_path.rstrip('?')))
 
 
+def login_failed(message, status=401):
+    """Show the sign-in page instead of redirecting back to /login.
+
+    Redirecting would start another provider round trip, and when the provider
+    keeps returning the same failure the browser loops between the two forever
+    rather than showing anyone the error.
+    """
+    session.pop('user', None)
+    session.pop('pkce_verifier', None)
+    flash(message, 'danger')
+    return render_template('login.html'), status
+
+
 @app.route('/login')
 def login():
     next_url = app_relative_next(request.args.get('next')) or '/'
+    # Held until the callback, where it proves this browser started the flow.
+    verifier = generate_code_verifier()
+    session['pkce_verifier'] = verifier
     callback_url = url_for('auth_callback', next=next_url, _external=True)
     try:
-        return redirect(auth_service.build_google_login_url(callback_url))
+        return redirect(auth_service.build_google_login_url(callback_url, verifier))
     except AuthConfigError as exc:
-        flash(str(exc), 'danger')
-        return render_template('login.html'), 500
+        return login_failed(str(exc), status=500)
 
 
 @app.route('/auth/callback')
 def auth_callback():
-    code = request.args.get('code')
     next_url = next_redirect_target(request.args.get('next'))
+    verifier = session.pop('pkce_verifier', None)
+
+    provider_error = request.args.get('error_description') or request.args.get('error')
+    if provider_error:
+        return login_failed(f'Google sign-in failed: {provider_error}')
+
+    code = request.args.get('code')
     if not code:
-        flash('Login failed. Please try again.', 'danger')
-        return redirect(url_for('login'))
+        return login_failed(
+            'Supabase did not return an authorization code. Check that the '
+            'callback URL is allowlisted in Supabase Auth.'
+        )
+    if not verifier:
+        return login_failed('That sign-in attempt expired. Please try again.')
+
     try:
-        user = auth_service.exchange_code_for_user(code)
-    except AuthConfigError as exc:
-        flash(str(exc), 'danger')
-        return redirect(url_for('login'))
+        user = auth_service.exchange_code_for_user(code, verifier)
+    except (AuthConfigError, AuthExchangeError) as exc:
+        return login_failed(str(exc))
+
     session['user'] = user
     record_login(user)
     claim_legacy_data(user)

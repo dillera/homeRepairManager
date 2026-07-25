@@ -151,8 +151,10 @@ def test_legacy_rows_are_invisible_until_claimed(client, db, monkeypatch):
 
     monkeypatch.setitem(client.application.config,
                         'LEGACY_OWNER_EMAIL', OWNER['email'])
-    from test_auth import FakeAuthService
-    monkeypatch.setattr('app.auth_service', FakeAuthService(dict(OWNER)))
+    from test_auth import FakeAuthService, start_login
+    fake_auth = FakeAuthService(dict(OWNER))
+    monkeypatch.setattr('app.auth_service', fake_auth)
+    start_login(client, fake_auth)
     client.get('/auth/callback?code=oauth-code')
 
     after = client.get('/properties')

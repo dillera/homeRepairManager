@@ -19,6 +19,17 @@ def fake_auth(monkeypatch):
     return service
 
 
+def callback_after_login(client, next_value, env=PROXY_ENV):
+    """Complete a sign-in the way a browser does: /login first, then back.
+
+    /login is what puts the PKCE verifier in the session, so calling the
+    callback on its own would be rejected before any redirect is built.
+    """
+    client.get('/login', environ_overrides=env)
+    return client.get(f'/auth/callback?code=abc&next={next_value}',
+                      environ_overrides=env)
+
+
 class EchoPathApp:
     def __call__(self, environ, start_response):
         body = (
@@ -85,8 +96,7 @@ def test_supabase_callback_url_uses_forwarded_https_scheme(anonymous_client, fak
 
 
 def test_post_login_redirect_keeps_the_mount_prefix(anonymous_client, fake_auth):
-    response = anonymous_client.get('/auth/callback?code=abc&next=/properties',
-                                    environ_overrides=PROXY_ENV)
+    response = callback_after_login(anonymous_client, '/properties')
 
     assert response.headers['Location'] == '/homerepair/properties'
 
@@ -98,8 +108,7 @@ def test_login_redirect_for_anonymous_users_keeps_the_mount_prefix(anonymous_cli
 
 
 def test_already_prefixed_next_is_not_doubled(anonymous_client, fake_auth):
-    response = anonymous_client.get('/auth/callback?code=abc&next=/homerepair/vendors',
-                                    environ_overrides=PROXY_ENV)
+    response = callback_after_login(anonymous_client, '/homerepair/vendors')
 
     assert response.headers['Location'] == '/homerepair/vendors'
 
@@ -113,8 +122,7 @@ def test_already_prefixed_next_is_not_doubled(anonymous_client, fake_auth):
 def test_offsite_next_targets_fall_back_to_the_dashboard(
         anonymous_client, fake_auth, hostile_next):
     """A crafted login link must not bounce an authenticated user off-site."""
-    response = anonymous_client.get(f'/auth/callback?code=abc&next={hostile_next}',
-                                    environ_overrides=PROXY_ENV)
+    response = callback_after_login(anonymous_client, hostile_next)
 
     assert response.headers['Location'] == '/homerepair/'
 
