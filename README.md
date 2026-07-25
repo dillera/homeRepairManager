@@ -68,8 +68,8 @@ to it. Two pieces make that work:
 that interrupts a deep link returns to the right page under the prefix. Values
 pointing at another site are discarded rather than followed.
 
-Set `SESSION_COOKIE_SECURE=1` wherever TLS is available; `scripts/deploy.sh`
-writes it into the generated environment file.
+Set `SESSION_COOKIE_SECURE=1` wherever TLS is available. Both deployment
+scripts write it into the generated environment file.
 
 ## Required environment variables
 
@@ -87,10 +87,19 @@ SESSION_COOKIE_SECURE=1
 
 ## Deployment
 
-Run from a git clone:
+Clone onto the server and run the setup script as root from the checkout:
 
 ```bash
-./scripts/deploy.sh
+sudo git clone https://github.com/dillera/homeRepairManager.git /opt/homeRepairManager
+cd /opt/homeRepairManager
+sudo ./deploy/setup.sh
 ```
 
-The script prompts for install user, install root, gunicorn port, Supabase URL, Supabase anon key, and the legacy owner email. It generates systemd and nginx config files and asks before replacing existing files.
+It finds a free localhost port, mounts the app on a subpath of an existing nginx
+vhost, and installs a systemd unit that survives reboots. `./deploy/setup.sh
+--inspect` shows what it would do without root and without changing anything.
+See [deploy/README.md](deploy/README.md) for details.
+
+`scripts/deploy.sh` is the older variant. It copies the code to `/opt/apps`
+rather than serving it from the checkout, and leaves you to wire the nginx
+snippet into a vhost by hand.
