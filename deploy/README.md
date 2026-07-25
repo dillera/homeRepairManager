@@ -22,8 +22,9 @@ Clone as your normal user. Only the setup script itself needs root.
    defaulting to the first block with TLS.
 4. Creates a virtualenv, installs dependencies, and runs the test suite. A
    failing suite aborts before anything is installed.
-5. Writes `instance/environment` with a generated `SECRET_KEY` and your Supabase
-   credentials, readable only by the service user.
+5. Writes `.env` in the checkout with a generated `SECRET_KEY` and your Supabase
+   credentials, mode `600`. systemd reads it directly through `EnvironmentFile`,
+   so it is the single place to change settings.
 6. Installs and enables a systemd unit, so the app restarts on failure and comes
    back after a reboot.
 7. Writes `/etc/nginx/snippets/homerepair.conf` and includes it in the chosen
@@ -41,10 +42,28 @@ can see, the ports it considers taken, and the port it would choose:
 ## Re-running
 
 Safe to re-run. An installed service keeps its port, existing Supabase
-credentials and `SECRET_KEY` are read back from `instance/environment` rather
-than re-prompted, and every file that gets replaced is copied to
-`<file>.bak.<timestamp>` first. If `nginx -t` rejects the result, the vhost is
-restored from that backup and the script stops.
+credentials and `SECRET_KEY` are read back from `.env` rather than re-prompted,
+and every file that gets replaced is copied to `<file>.bak.<timestamp>` first.
+If `nginx -t` rejects the result, the vhost is restored from that backup and the
+script stops.
+
+`APPLICATION_ROOT`, `FLASK_INSTANCE_PATH` and `SESSION_COOKIE_SECURE` are always
+rewritten to match what the run configured. Copying `.env.example` onto a server
+otherwise leaves `FLASK_INSTANCE_PATH` pointing at a directory that does not
+exist there, quietly putting the database somewhere unexpected.
+
+## Changing settings later
+
+Edit `.env` in the checkout and restart:
+
+```bash
+nano ~/homeRepairManager/.env
+sudo systemctl restart homerepair
+```
+
+Nothing loads `.env` automatically — Flask does not read it, and gunicorn does
+not either. It works because the systemd unit names it in `EnvironmentFile`, so
+a restart is what applies a change.
 
 ## Running from a home directory
 

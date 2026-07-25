@@ -36,7 +36,10 @@ SERVICE_NAME="$APP_NAME.service"
 SERVICE_PATH="$SYSTEMD_DIR/$SERVICE_NAME"
 INSTANCE_DIR="$REPO_DIR/instance"
 VENV_DIR="$REPO_DIR/venv"
-ENVIRONMENT_FILE="$INSTANCE_DIR/environment"
+# The .env name people expect, and the one .env.example documents. systemd
+# reads it directly via EnvironmentFile, so there is one place to edit.
+ENVIRONMENT_FILE="$REPO_DIR/.env"
+LEGACY_ENVIRONMENT_FILE="$INSTANCE_DIR/environment"
 BACKUP_SUFFIX=".bak.$(date +%Y%m%d%H%M%S)"
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -315,6 +318,13 @@ info "Running the test suite"
 
 mkdir -p "$INSTANCE_DIR"
 
+# Earlier installs kept settings under instance/. Adopt them so an upgrade
+# does not silently fall back to prompting for credentials again.
+if [[ ! -f "$ENVIRONMENT_FILE" && -f "$LEGACY_ENVIRONMENT_FILE" ]]; then
+    info "Moving $LEGACY_ENVIRONMENT_FILE to $ENVIRONMENT_FILE"
+    mv "$LEGACY_ENVIRONMENT_FILE" "$ENVIRONMENT_FILE"
+fi
+
 if [[ -f "$ENVIRONMENT_FILE" ]]; then
     info "Keeping existing $ENVIRONMENT_FILE"
     SECRET_KEY="$(grep -E '^SECRET_KEY=' "$ENVIRONMENT_FILE" | cut -d= -f2- || true)"
@@ -322,13 +332,27 @@ if [[ -f "$ENVIRONMENT_FILE" ]]; then
     SUPABASE_ANON_KEY="$(grep -E '^SUPABASE_ANON_KEY=' "$ENVIRONMENT_FILE" | cut -d= -f2- || true)"
     LEGACY_OWNER_EMAIL="$(grep -E '^LEGACY_OWNER_EMAIL=' "$ENVIRONMENT_FILE" | cut -d= -f2- || true)"
 else
-    SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    SECRET_KEY=""
     SUPABASE_URL="$(prompt 'Supabase project URL')"
     SUPABASE_ANON_KEY="$(prompt 'Supabase anon public key')"
     LEGACY_OWNER_EMAIL="$(prompt_optional 'Email that claims pre-multi-user data')"
 fi
 
+# Also covers a hand-written file that never had one.
+if [[ -z "$SECRET_KEY" ]]; then
+    SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    info "Generated a new SECRET_KEY."
+fi
+
+[[ -n "$SUPABASE_ANON_KEY" ]] \
+    || warn "SUPABASE_ANON_KEY is empty. Google sign-in will fail until it is set."
+
+# APPLICATION_ROOT, FLASK_INSTANCE_PATH and SESSION_COOKIE_SECURE are always
+# rewritten from what this run actually configured. A file copied from
+# .env.example otherwise keeps pointing the database somewhere that does not
+# exist on this host.
 cat >"$ENVIRONMENT_FILE" <<EOF
+# Managed by deploy/setup.sh. Read by systemd via EnvironmentFile.
 SECRET_KEY=$SECRET_KEY
 SUPABASE_URL=$SUPABASE_URL
 SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
