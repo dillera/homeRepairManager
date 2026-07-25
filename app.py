@@ -22,7 +22,7 @@ if app.config['SECRET_KEY'] == DEFAULT_SECRET_KEY:
 # address claims them. Set it empty to leave that data permanently unowned.
 app.config['LEGACY_OWNER_EMAIL'] = os.environ.get(
     'LEGACY_OWNER_EMAIL',
-    'dillera@dillernet.com'
+    'dillera@gmail.com'
 ).strip().lower()
 # The session cookie carries the tenant identity, so mark it Secure wherever
 # TLS is available. Left off by default so plain-http local runs still work.
