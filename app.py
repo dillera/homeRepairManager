@@ -1,9 +1,11 @@
 from flask import (Flask, render_template, request, redirect,
                      url_for, flash, abort, session, g)
+from werkzeug.middleware.proxy_fix import ProxyFix
 from auth import AuthConfigError, SupabaseAuthService
 from models import (claim_unowned_rows, ensure_user, get_db, init_db,
                     log_audit, log_changes, record_login)
 from datetime import datetime
+from urllib.parse import urlsplit
 import os
 
 INSTANCE_PATH = os.environ.get('FLASK_INSTANCE_PATH')
@@ -21,6 +23,12 @@ app.config['LEGACY_OWNER_EMAIL'] = os.environ.get(
     'LEGACY_OWNER_EMAIL',
     'dillera@dillernet.com'
 ).strip().lower()
+# The session cookie carries the tenant identity, so mark it Secure wherever
+# TLS is available. Left off by default so plain-http local runs still work.
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get(
+    'SESSION_COOKIE_SECURE', '0'
+) == '1'
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 init_db(app)
 auth_service = SupabaseAuthService()
@@ -50,6 +58,12 @@ APPLICATION_ROOT = os.environ.get('APPLICATION_ROOT', '').strip()
 if APPLICATION_ROOT and APPLICATION_ROOT != '/':
     app.config['APPLICATION_ROOT'] = APPLICATION_ROOT.rstrip('/')
     app.wsgi_app = PrefixMiddleware(app.wsgi_app, app.config['APPLICATION_ROOT'])
+
+# Outermost, so the forwarded scheme and client IP are corrected before the
+# prefix is stripped. Without this the app sees plain http behind nginx and
+# hands Supabase an http:// callback URL that will not match the allowlist.
+# Gunicorn binds to localhost, so only nginx can set these headers.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # --- Constants ---
 
@@ -139,6 +153,47 @@ def parse_int(value):
         return None
 
 
+def app_relative_next(candidate):
+    """Reduce a ?next= value to a path inside this app, or None if unusable.
+
+    Absolute and protocol-relative URLs are rejected so a crafted login link
+    cannot bounce a freshly authenticated user to another site. Any mount
+    prefix is stripped here and re-applied by next_redirect_target(), which
+    keeps the value stable no matter where the app is mounted.
+    """
+    if not candidate or not candidate.startswith('/'):
+        return None
+    if candidate.startswith('//') or candidate.startswith('/\\'):
+        return None
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc:
+        return None
+    path = parsed.path + (f'?{parsed.query}' if parsed.query else '')
+    root = request.script_root
+    if root and (path == root or path.startswith(f'{root}/')):
+        path = path[len(root):]
+    return path or '/'
+
+
+def next_redirect_target(candidate):
+    """Turn a ?next= value into a URL the browser can follow behind a proxy."""
+    return request.script_root + (app_relative_next(candidate) or '/')
+
+
+def local_referrer():
+    """The referring page, but only when it is a page of this app.
+
+    Referer already carries the mount prefix, so it is used as-is.
+    """
+    referrer = request.referrer
+    if not referrer:
+        return None
+    parsed = urlsplit(referrer)
+    if parsed.netloc and parsed.netloc != request.host:
+        return None
+    return (parsed.path + (f'?{parsed.query}' if parsed.query else '')) or None
+
+
 @app.before_request
 def require_login():
     allowed_endpoints = {'login', 'auth_callback', 'logout', 'static'}
@@ -156,7 +211,7 @@ def require_login():
 
 @app.route('/login')
 def login():
-    next_url = request.args.get('next') or url_for('dashboard')
+    next_url = app_relative_next(request.args.get('next')) or '/'
     callback_url = url_for('auth_callback', next=next_url, _external=True)
     try:
         return redirect(auth_service.build_google_login_url(callback_url))
@@ -168,7 +223,7 @@ def login():
 @app.route('/auth/callback')
 def auth_callback():
     code = request.args.get('code')
-    next_url = request.args.get('next') or url_for('dashboard')
+    next_url = next_redirect_target(request.args.get('next'))
     if not code:
         flash('Login failed. Please try again.', 'danger')
         return redirect(url_for('login'))
@@ -764,7 +819,7 @@ def project_status_update(id):
         )
         db.commit()
         flash(f'Project status updated to {new_status.replace("_", " ").title()}.', 'success')
-    return redirect(request.referrer or url_for('project_detail', id=id))
+    return redirect(local_referrer() or url_for('project_detail', id=id))
 
 
 # --- Audit Log ---

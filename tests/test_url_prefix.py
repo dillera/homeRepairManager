@@ -1,4 +1,22 @@
+import pytest
+
 from app import PrefixMiddleware
+from test_auth import FakeAuthService
+
+# What nginx sends when proxying https://apps.diller.org/homerepair to gunicorn.
+PROXY_ENV = {
+    'SCRIPT_NAME': '/homerepair',
+    'HTTP_HOST': 'apps.diller.org',
+    'HTTP_X_FORWARDED_PROTO': 'https',
+    'HTTP_X_FORWARDED_FOR': '203.0.113.9',
+}
+
+
+@pytest.fixture()
+def fake_auth(monkeypatch):
+    service = FakeAuthService()
+    monkeypatch.setattr('app.auth_service', service)
+    return service
 
 
 class EchoPathApp:
@@ -55,3 +73,72 @@ def test_url_generation_uses_script_name_prefix(client):
     assert response.status_code == 200
     assert b'href="/homerepair/properties"' in response.data
     assert b'href="/homerepair/static/css/style.css"' in response.data
+
+
+def test_supabase_callback_url_uses_forwarded_https_scheme(anonymous_client, fake_auth):
+    """nginx terminates TLS, so the app must not hand Supabase an http:// URL."""
+    anonymous_client.get('/login?next=/properties', environ_overrides=PROXY_ENV)
+
+    assert fake_auth.login_redirect_url == (
+        'https://apps.diller.org/homerepair/auth/callback?next=/properties'
+    )
+
+
+def test_post_login_redirect_keeps_the_mount_prefix(anonymous_client, fake_auth):
+    response = anonymous_client.get('/auth/callback?code=abc&next=/properties',
+                                    environ_overrides=PROXY_ENV)
+
+    assert response.headers['Location'] == '/homerepair/properties'
+
+
+def test_login_redirect_for_anonymous_users_keeps_the_mount_prefix(anonymous_client):
+    response = anonymous_client.get('/properties', environ_overrides=PROXY_ENV)
+
+    assert response.headers['Location'] == '/homerepair/login?next=/properties'
+
+
+def test_already_prefixed_next_is_not_doubled(anonymous_client, fake_auth):
+    response = anonymous_client.get('/auth/callback?code=abc&next=/homerepair/vendors',
+                                    environ_overrides=PROXY_ENV)
+
+    assert response.headers['Location'] == '/homerepair/vendors'
+
+
+@pytest.mark.parametrize('hostile_next', [
+    'https://evil.example.com/steal',
+    '//evil.example.com/steal',
+    'http://evil.example.com',
+    '/\\evil.example.com',
+])
+def test_offsite_next_targets_fall_back_to_the_dashboard(
+        anonymous_client, fake_auth, hostile_next):
+    """A crafted login link must not bounce an authenticated user off-site."""
+    response = anonymous_client.get(f'/auth/callback?code=abc&next={hostile_next}',
+                                    environ_overrides=PROXY_ENV)
+
+    assert response.headers['Location'] == '/homerepair/'
+
+
+def test_status_update_returns_to_a_local_referrer_only(client, db):
+    from test_routes import create_project, create_property
+
+    create_property(client)
+    prop = db.execute('SELECT * FROM property').fetchone()
+    create_project(client, prop['id'])
+    project = db.execute('SELECT * FROM project').fetchone()
+
+    # The signed-in cookie belongs to localhost, so keep the host consistent
+    # and vary only the referring site.
+    mounted = {'SCRIPT_NAME': '/homerepair'}
+    offsite = client.post(
+        f'/projects/{project["id"]}/status', data={'status': 'in_progress'},
+        environ_overrides=mounted, headers={'Referer': 'https://evil.example.com/x'},
+    )
+    local = client.post(
+        f'/projects/{project["id"]}/status', data={'status': 'completed'},
+        environ_overrides=mounted,
+        headers={'Referer': 'http://localhost/homerepair/projects'},
+    )
+
+    assert offsite.headers['Location'] == f'/homerepair/projects/{project["id"]}'
+    assert local.headers['Location'] == '/homerepair/projects'

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="homerepair"
-HOST_NAME="app.diller.org"
+DEFAULT_HOST_NAME="app.diller.org"
 URL_PREFIX="/homerepair"
 DEFAULT_PORT="8010"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +47,7 @@ require_command python3
 require_command rsync
 require_command sudo
 
+HOST_NAME="$(prompt "Public hostname" "$DEFAULT_HOST_NAME")"
 INSTALL_USER="$(prompt "Install as user" "$(id -un)")"
 INSTALL_ROOT="$(prompt "Install root directory" "/opt/apps")"
 APP_PORT="$(prompt "Gunicorn localhost port" "$DEFAULT_PORT")"
@@ -106,7 +107,8 @@ ENVIRONMENT_FILE="$APP_DIR/environment"
 ENVIRONMENT_CONTENT="SECRET_KEY=$(sudo cat "$SECRET_KEY_FILE")
 SUPABASE_URL=$SUPABASE_URL
 SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
-LEGACY_OWNER_EMAIL=$LEGACY_OWNER_EMAIL"
+LEGACY_OWNER_EMAIL=$LEGACY_OWNER_EMAIL
+SESSION_COOKIE_SECURE=1"
 if [[ -f "$ENVIRONMENT_FILE" ]]; then
     if confirm "$ENVIRONMENT_FILE already exists. Replace it with current deployment values?"; then
         printf '%s\n' "$ENVIRONMENT_CONTENT" | sudo tee "$ENVIRONMENT_FILE" >/dev/null
@@ -157,6 +159,8 @@ sudo mkdir -p /etc/nginx/snippets
 write_file "$NGINX_PATH" "$NGINX_CONTENT"
 
 echo "Deployment files installed."
+echo "Allow this callback URL in Supabase Auth (wildcard covers the ?next= value):"
+echo "    https://$HOST_NAME$URL_PREFIX/auth/callback**"
 echo "Add this inside the server block for https://$HOST_NAME:"
 echo "    include $NGINX_PATH;"
 echo "Then run:"
