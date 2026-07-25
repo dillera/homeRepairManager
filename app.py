@@ -1,16 +1,26 @@
 from flask import (Flask, render_template, request, redirect,
-                     url_for, flash, abort, session)
+                     url_for, flash, abort, session, g)
 from auth import AuthConfigError, SupabaseAuthService
-from models import get_db, init_db, log_audit, log_changes
+from models import (claim_unowned_rows, ensure_user, get_db, init_db,
+                    log_audit, log_changes, record_login)
 from datetime import datetime
 import os
 
 INSTANCE_PATH = os.environ.get('FLASK_INSTANCE_PATH')
 app = Flask(__name__, instance_path=INSTANCE_PATH) if INSTANCE_PATH else Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get(
-    'SECRET_KEY',
-    'dev-secret-change-in-production'
-)
+DEFAULT_SECRET_KEY = 'dev-secret-change-in-production'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', DEFAULT_SECRET_KEY)
+if app.config['SECRET_KEY'] == DEFAULT_SECRET_KEY:
+    app.logger.warning(
+        'SECRET_KEY is the built-in default. The signed session cookie is the '
+        'only boundary between tenants, so set SECRET_KEY before serving users.'
+    )
+# Rows that predate multi-user support have no owner. The first login by this
+# address claims them. Set it empty to leave that data permanently unowned.
+app.config['LEGACY_OWNER_EMAIL'] = os.environ.get(
+    'LEGACY_OWNER_EMAIL',
+    'dillera@dillernet.com'
+).strip().lower()
 
 init_db(app)
 auth_service = SupabaseAuthService()
@@ -91,12 +101,55 @@ def inject_constants():
     )
 
 
+# --- Tenancy helpers ---
+
+def current_user_id():
+    """The owner scope for every query in this request."""
+    user_id = g.get('user_id')
+    if not user_id:
+        abort(401)
+    return user_id
+
+
+def owned_property(id):
+    return get_db().execute(
+        'SELECT * FROM property WHERE id = ? AND user_id = ?',
+        (id, current_user_id())
+    ).fetchone()
+
+
+def owned_vendor(id):
+    return get_db().execute(
+        'SELECT * FROM vendor WHERE id = ? AND user_id = ?',
+        (id, current_user_id())
+    ).fetchone()
+
+
+def owned_project(id):
+    return get_db().execute(
+        'SELECT * FROM project WHERE id = ? AND user_id = ?',
+        (id, current_user_id())
+    ).fetchone()
+
+
+def parse_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @app.before_request
 def require_login():
     allowed_endpoints = {'login', 'auth_callback', 'logout', 'static'}
     if request.endpoint in allowed_endpoints:
         return None
-    if session.get('user'):
+    user = session.get('user')
+    if user and user.get('id'):
+        g.user_id = user['id']
+        # Keeps the app_user row alive for foreign keys even if a session
+        # outlives the database it was created against.
+        ensure_user(user)
         return None
     return redirect(url_for('login', next=request.full_path.rstrip('?')))
 
@@ -120,12 +173,27 @@ def auth_callback():
         flash('Login failed. Please try again.', 'danger')
         return redirect(url_for('login'))
     try:
-        session['user'] = auth_service.exchange_code_for_user(code)
+        user = auth_service.exchange_code_for_user(code)
     except AuthConfigError as exc:
         flash(str(exc), 'danger')
         return redirect(url_for('login'))
+    session['user'] = user
+    record_login(user)
+    claim_legacy_data(user)
     flash('Signed in successfully.', 'success')
     return redirect(next_url)
+
+
+def claim_legacy_data(user):
+    legacy_owner = app.config.get('LEGACY_OWNER_EMAIL')
+    if not legacy_owner:
+        return
+    if (user.get('email') or '').strip().lower() != legacy_owner:
+        return
+    claimed = claim_unowned_rows(user['id'])
+    if claimed:
+        flash(f'Imported {claimed} record(s) from before multi-user support.',
+              'info')
 
 
 @app.route('/logout', methods=['POST'])
@@ -174,25 +242,38 @@ def status_label_filter(value):
 @app.route('/')
 def dashboard():
     db = get_db()
+    user_id = current_user_id()
     stats = {
-        'properties': db.execute('SELECT COUNT(*) FROM property').fetchone()[0],
-        'active': db.execute("SELECT COUNT(*) FROM project WHERE status = 'in_progress'").fetchone()[0],
-        'completed': db.execute("SELECT COUNT(*) FROM project WHERE status = 'completed'").fetchone()[0],
-        'total_spend': db.execute("SELECT COALESCE(SUM(cost), 0) FROM project WHERE status != 'cancelled'").fetchone()[0],
+        'properties': db.execute(
+            'SELECT COUNT(*) FROM property WHERE user_id = ?', (user_id,)
+        ).fetchone()[0],
+        'active': db.execute(
+            "SELECT COUNT(*) FROM project WHERE user_id = ? AND status = 'in_progress'",
+            (user_id,)
+        ).fetchone()[0],
+        'completed': db.execute(
+            "SELECT COUNT(*) FROM project WHERE user_id = ? AND status = 'completed'",
+            (user_id,)
+        ).fetchone()[0],
+        'total_spend': db.execute(
+            "SELECT COALESCE(SUM(cost), 0) FROM project WHERE user_id = ? AND status != 'cancelled'",
+            (user_id,)
+        ).fetchone()[0],
     }
     recent_projects = db.execute('''
         SELECT p.*, pr.name as property_name, v.name as vendor_name
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
+        WHERE p.user_id = ?
         ORDER BY p.updated_at DESC LIMIT 5
-    ''').fetchall()
+    ''', (user_id,)).fetchall()
     active_projects = db.execute('''
         SELECT p.*, pr.name as property_name, v.name as vendor_name
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
-        WHERE p.status = 'in_progress'
+        WHERE p.user_id = ? AND p.status = 'in_progress'
         ORDER BY
             CASE p.priority
                 WHEN 'urgent' THEN 0
@@ -201,10 +282,11 @@ def dashboard():
                 WHEN 'low' THEN 3
             END,
             p.date_start DESC
-    ''').fetchall()
+    ''', (user_id,)).fetchall()
     recent_audit = db.execute('''
-        SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 10
-    ''').fetchall()
+        SELECT * FROM audit_log WHERE user_id = ?
+        ORDER BY timestamp DESC LIMIT 10
+    ''', (user_id,)).fetchall()
     return render_template('index.html', stats=stats,
                            recent_projects=recent_projects,
                            active_projects=active_projects,
@@ -222,16 +304,18 @@ def property_list():
             SUM(CASE WHEN pj.status = 'in_progress' THEN 1 ELSE 0 END) as active_count,
             COALESCE(SUM(pj.cost), 0) as total_spend
         FROM property pr
-        LEFT JOIN project pj ON pj.property_id = pr.id
+        LEFT JOIN project pj ON pj.property_id = pr.id AND pj.user_id = pr.user_id
+        WHERE pr.user_id = ?
         GROUP BY pr.id
         ORDER BY pr.name
-    ''').fetchall()
+    ''', (current_user_id(),)).fetchall()
     return render_template('properties/list.html', properties=properties)
 
 
 @app.route('/properties/new', methods=['GET', 'POST'])
 def property_create():
     if request.method == 'POST':
+        user_id = current_user_id()
         name = request.form.get('name', '').strip()
         address = request.form.get('address', '').strip()
         if not name or not address:
@@ -239,16 +323,16 @@ def property_create():
             return render_template('properties/form.html', prop=request.form)
         db = get_db()
         cursor = db.execute(
-            '''INSERT INTO property (name, address, city, state, zip_code, notes)
-               VALUES (?, ?, ?, ?, ?, ?)''',
-            (name, address,
+            '''INSERT INTO property (user_id, name, address, city, state, zip_code, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?)''',
+            (user_id, name, address,
              request.form.get('city', '').strip(),
              request.form.get('state', '').strip(),
              request.form.get('zip_code', '').strip(),
              request.form.get('notes', '').strip())
         )
         db.commit()
-        log_audit('property', cursor.lastrowid, 'created',
+        log_audit(user_id, 'property', cursor.lastrowid, 'created',
                   summary=f'Property "{name}" created')
         flash(f'Property "{name}" created.', 'success')
         return redirect(url_for('property_detail', id=cursor.lastrowid))
@@ -258,14 +342,15 @@ def property_create():
 @app.route('/properties/<int:id>')
 def property_detail(id):
     db = get_db()
-    prop = db.execute('SELECT * FROM property WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    prop = owned_property(id)
     if not prop:
         abort(404)
     projects = db.execute('''
         SELECT p.*, v.name as vendor_name
         FROM project p
         LEFT JOIN vendor v ON p.vendor_id = v.id
-        WHERE p.property_id = ?
+        WHERE p.property_id = ? AND p.user_id = ?
         ORDER BY
             CASE p.status
                 WHEN 'in_progress' THEN 0
@@ -274,14 +359,15 @@ def property_detail(id):
                 WHEN 'cancelled' THEN 3
             END,
             p.date_start DESC
-    ''', (id,)).fetchall()
+    ''', (id, user_id)).fetchall()
     audit = db.execute('''
         SELECT a.* FROM audit_log a
-        WHERE (a.entity_type = 'project' AND a.entity_id IN
-               (SELECT id FROM project WHERE property_id = ?))
-        OR (a.entity_type = 'property' AND a.entity_id = ?)
+        WHERE a.user_id = ?
+        AND ((a.entity_type = 'project' AND a.entity_id IN
+               (SELECT id FROM project WHERE property_id = ? AND user_id = ?))
+        OR (a.entity_type = 'property' AND a.entity_id = ?))
         ORDER BY a.timestamp DESC LIMIT 50
-    ''', (id, id)).fetchall()
+    ''', (user_id, id, user_id, id)).fetchall()
     total_spend = sum(p['cost'] for p in projects if p['cost'])
     return render_template('properties/detail.html', prop=prop,
                            projects=projects, audit=audit,
@@ -291,7 +377,8 @@ def property_detail(id):
 @app.route('/properties/<int:id>/edit', methods=['GET', 'POST'])
 def property_edit(id):
     db = get_db()
-    prop = db.execute('SELECT * FROM property WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    prop = owned_property(id)
     if not prop:
         abort(404)
     if request.method == 'POST':
@@ -308,14 +395,15 @@ def property_edit(id):
             'zip_code': request.form.get('zip_code', '').strip(),
             'notes': request.form.get('notes', '').strip(),
         }
-        log_changes('property', id, prop, new_data,
+        log_changes(user_id, 'property', id, prop, new_data,
                      ['name', 'address', 'city', 'state', 'zip_code', 'notes'])
         db.execute(
             '''UPDATE property SET name=?, address=?, city=?, state=?,
                zip_code=?, notes=?, updated_at=CURRENT_TIMESTAMP
-               WHERE id=?''',
+               WHERE id=? AND user_id=?''',
             (new_data['name'], new_data['address'], new_data['city'],
-             new_data['state'], new_data['zip_code'], new_data['notes'], id)
+             new_data['state'], new_data['zip_code'], new_data['notes'],
+             id, user_id)
         )
         db.commit()
         flash(f'Property "{name}" updated.', 'success')
@@ -326,12 +414,13 @@ def property_edit(id):
 @app.route('/properties/<int:id>/delete', methods=['POST'])
 def property_delete(id):
     db = get_db()
-    prop = db.execute('SELECT * FROM property WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    prop = owned_property(id)
     if not prop:
         abort(404)
-    db.execute('DELETE FROM property WHERE id = ?', (id,))
+    db.execute('DELETE FROM property WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
-    log_audit('property', id, 'deleted',
+    log_audit(user_id, 'property', id, 'deleted',
               summary=f'Property "{prop["name"]}" deleted')
     flash(f'Property "{prop["name"]}" deleted.', 'warning')
     return redirect(url_for('property_list'))
@@ -346,25 +435,27 @@ def vendor_list():
         SELECT v.*,
             COUNT(p.id) as project_count
         FROM vendor v
-        LEFT JOIN project p ON p.vendor_id = v.id
+        LEFT JOIN project p ON p.vendor_id = v.id AND p.user_id = v.user_id
+        WHERE v.user_id = ?
         GROUP BY v.id
         ORDER BY v.name
-    ''').fetchall()
+    ''', (current_user_id(),)).fetchall()
     return render_template('vendors/list.html', vendors=vendors)
 
 
 @app.route('/vendors/new', methods=['GET', 'POST'])
 def vendor_create():
     if request.method == 'POST':
+        user_id = current_user_id()
         name = request.form.get('name', '').strip()
         if not name:
             flash('Vendor name is required.', 'danger')
             return render_template('vendors/form.html', vendor=request.form)
         db = get_db()
         cursor = db.execute(
-            '''INSERT INTO vendor (name, phone, email, specialty, website, notes)
-               VALUES (?, ?, ?, ?, ?, ?)''',
-            (name,
+            '''INSERT INTO vendor (user_id, name, phone, email, specialty, website, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?)''',
+            (user_id, name,
              request.form.get('phone', '').strip(),
              request.form.get('email', '').strip(),
              request.form.get('specialty', '').strip(),
@@ -372,7 +463,7 @@ def vendor_create():
              request.form.get('notes', '').strip())
         )
         db.commit()
-        log_audit('vendor', cursor.lastrowid, 'created',
+        log_audit(user_id, 'vendor', cursor.lastrowid, 'created',
                   summary=f'Vendor "{name}" created')
         flash(f'Vendor "{name}" created.', 'success')
         return redirect(url_for('vendor_list'))
@@ -382,7 +473,8 @@ def vendor_create():
 @app.route('/vendors/<int:id>/edit', methods=['GET', 'POST'])
 def vendor_edit(id):
     db = get_db()
-    vendor = db.execute('SELECT * FROM vendor WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    vendor = owned_vendor(id)
     if not vendor:
         abort(404)
     if request.method == 'POST':
@@ -398,14 +490,15 @@ def vendor_edit(id):
             'website': request.form.get('website', '').strip(),
             'notes': request.form.get('notes', '').strip(),
         }
-        log_changes('vendor', id, vendor, new_data,
+        log_changes(user_id, 'vendor', id, vendor, new_data,
                      ['name', 'phone', 'email', 'specialty', 'website', 'notes'])
         db.execute(
             '''UPDATE vendor SET name=?, phone=?, email=?, specialty=?,
                website=?, notes=?, updated_at=CURRENT_TIMESTAMP
-               WHERE id=?''',
+               WHERE id=? AND user_id=?''',
             (new_data['name'], new_data['phone'], new_data['email'],
-             new_data['specialty'], new_data['website'], new_data['notes'], id)
+             new_data['specialty'], new_data['website'], new_data['notes'],
+             id, user_id)
         )
         db.commit()
         flash(f'Vendor "{name}" updated.', 'success')
@@ -416,13 +509,17 @@ def vendor_edit(id):
 @app.route('/vendors/<int:id>/delete', methods=['POST'])
 def vendor_delete(id):
     db = get_db()
-    vendor = db.execute('SELECT * FROM vendor WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    vendor = owned_vendor(id)
     if not vendor:
         abort(404)
-    db.execute('UPDATE project SET vendor_id = NULL WHERE vendor_id = ?', (id,))
-    db.execute('DELETE FROM vendor WHERE id = ?', (id,))
+    db.execute(
+        'UPDATE project SET vendor_id = NULL WHERE vendor_id = ? AND user_id = ?',
+        (id, user_id)
+    )
+    db.execute('DELETE FROM vendor WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
-    log_audit('vendor', id, 'deleted',
+    log_audit(user_id, 'vendor', id, 'deleted',
               summary=f'Vendor "{vendor["name"]}" deleted')
     flash(f'Vendor "{vendor["name"]}" deleted.', 'warning')
     return redirect(url_for('vendor_list'))
@@ -433,6 +530,7 @@ def vendor_delete(id):
 @app.route('/projects')
 def project_list():
     db = get_db()
+    user_id = current_user_id()
     status_filter = request.args.get('status', '')
     category_filter = request.args.get('category', '')
     property_filter = request.args.get('property_id', '')
@@ -442,18 +540,18 @@ def project_list():
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
-        WHERE 1=1
+        WHERE p.user_id = ?
     '''
-    params = []
+    params = [user_id]
     if status_filter:
         query += ' AND p.status = ?'
         params.append(status_filter)
     if category_filter:
         query += ' AND p.category = ?'
         params.append(category_filter)
-    if property_filter:
+    if parse_int(property_filter) is not None:
         query += ' AND p.property_id = ?'
-        params.append(int(property_filter))
+        params.append(parse_int(property_filter))
 
     query += '''
         ORDER BY
@@ -466,7 +564,9 @@ def project_list():
             p.updated_at DESC
     '''
     projects = db.execute(query, params).fetchall()
-    properties = db.execute('SELECT id, name FROM property ORDER BY name').fetchall()
+    properties = db.execute(
+        'SELECT id, name FROM property WHERE user_id = ? ORDER BY name', (user_id,)
+    ).fetchall()
     return render_template('projects/list.html', projects=projects,
                            properties=properties,
                            status_filter=status_filter,
@@ -474,47 +574,91 @@ def project_list():
                            property_filter=property_filter)
 
 
+def project_form_options(user_id):
+    db = get_db()
+    return (
+        db.execute('SELECT id, name FROM property WHERE user_id = ? ORDER BY name',
+                   (user_id,)).fetchall(),
+        db.execute('SELECT id, name FROM vendor WHERE user_id = ? ORDER BY name',
+                   (user_id,)).fetchall(),
+    )
+
+
+def project_form_input(user_id):
+    """Validate submitted project fields, returning (data, error).
+
+    property_id and vendor_id are checked against the current user so a project
+    can never be attached to another tenant's records.
+    """
+    title = request.form.get('title', '').strip()
+    property_id = parse_int(request.form.get('property_id'))
+    if not title or property_id is None:
+        return None, 'Title and property are required.'
+    if not owned_property(property_id):
+        return None, 'Select a valid property.'
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        return None, 'Select a valid vendor.'
+
+    cost_str = request.form.get('cost', '').strip()
+    try:
+        cost = float(cost_str) if cost_str else None
+    except ValueError:
+        return None, 'Cost must be a number.'
+
+    status = request.form.get('status', 'planned')
+    if status not in STATUSES:
+        return None, 'Select a valid status.'
+    priority = request.form.get('priority', 'medium')
+    if priority not in PRIORITIES:
+        return None, 'Select a valid priority.'
+    category = request.form.get('category', 'general')
+    if category not in CATEGORY_MAP:
+        return None, 'Select a valid category.'
+
+    return {
+        'property_id': property_id,
+        'vendor_id': vendor_id,
+        'title': title,
+        'description': request.form.get('description', '').strip(),
+        'category': category,
+        'status': status,
+        'cost': cost,
+        'date_start': request.form.get('date_start', '').strip() or None,
+        'date_end': request.form.get('date_end', '').strip() or None,
+        'priority': priority,
+        'notes': request.form.get('notes', '').strip(),
+    }, None
+
+
 @app.route('/projects/new', methods=['GET', 'POST'])
 def project_create():
     db = get_db()
+    user_id = current_user_id()
     if request.method == 'POST':
-        title = request.form.get('title', '').strip()
-        property_id = request.form.get('property_id')
-        category = request.form.get('category', 'general')
-        if not title or not property_id:
-            flash('Title and property are required.', 'danger')
-            properties = db.execute('SELECT id, name FROM property ORDER BY name').fetchall()
-            vendors = db.execute('SELECT id, name FROM vendor ORDER BY name').fetchall()
+        data, error = project_form_input(user_id)
+        if error:
+            flash(error, 'danger')
+            properties, vendors = project_form_options(user_id)
             return render_template('projects/form.html', project=request.form,
                                    properties=properties, vendors=vendors)
-        cost_str = request.form.get('cost', '').strip()
-        cost = float(cost_str) if cost_str else None
-        vendor_id = request.form.get('vendor_id') or None
-        if vendor_id:
-            vendor_id = int(vendor_id)
 
         cursor = db.execute(
-            '''INSERT INTO project (property_id, vendor_id, title, description,
+            '''INSERT INTO project (user_id, property_id, vendor_id, title, description,
                category, status, cost, date_start, date_end, priority, notes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (int(property_id), vendor_id, title,
-             request.form.get('description', '').strip(),
-             category,
-             request.form.get('status', 'planned'),
-             cost,
-             request.form.get('date_start', '').strip() or None,
-             request.form.get('date_end', '').strip() or None,
-             request.form.get('priority', 'medium'),
-             request.form.get('notes', '').strip())
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (user_id, data['property_id'], data['vendor_id'], data['title'],
+             data['description'], data['category'], data['status'], data['cost'],
+             data['date_start'], data['date_end'], data['priority'], data['notes'])
         )
         db.commit()
-        log_audit('project', cursor.lastrowid, 'created',
-                  summary=f'Project "{title}" created')
-        flash(f'Project "{title}" created.', 'success')
+        log_audit(user_id, 'project', cursor.lastrowid, 'created',
+                  summary=f'Project "{data["title"]}" created')
+        flash(f'Project "{data["title"]}" created.', 'success')
         return redirect(url_for('project_detail', id=cursor.lastrowid))
 
-    properties = db.execute('SELECT id, name FROM property ORDER BY name').fetchall()
-    vendors = db.execute('SELECT id, name FROM vendor ORDER BY name').fetchall()
+    properties, vendors = project_form_options(user_id)
     pre_property = request.args.get('property_id', '')
     return render_template('projects/form.html', project=None,
                            properties=properties, vendors=vendors,
@@ -524,6 +668,7 @@ def project_create():
 @app.route('/projects/<int:id>')
 def project_detail(id):
     db = get_db()
+    user_id = current_user_id()
     project = db.execute('''
         SELECT p.*, pr.name as property_name, pr.id as prop_id,
                v.name as vendor_name, v.phone as vendor_phone,
@@ -531,53 +676,34 @@ def project_detail(id):
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
-        WHERE p.id = ?
-    ''', (id,)).fetchone()
+        WHERE p.id = ? AND p.user_id = ?
+    ''', (id, user_id)).fetchone()
     if not project:
         abort(404)
     audit = db.execute('''
         SELECT * FROM audit_log
-        WHERE entity_type = 'project' AND entity_id = ?
+        WHERE user_id = ? AND entity_type = 'project' AND entity_id = ?
         ORDER BY timestamp DESC
-    ''', (id,)).fetchall()
+    ''', (user_id, id)).fetchall()
     return render_template('projects/detail.html', project=project, audit=audit)
 
 
 @app.route('/projects/<int:id>/edit', methods=['GET', 'POST'])
 def project_edit(id):
     db = get_db()
-    project = db.execute('SELECT * FROM project WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    project = owned_project(id)
     if not project:
         abort(404)
     if request.method == 'POST':
-        title = request.form.get('title', '').strip()
-        property_id = request.form.get('property_id')
-        if not title or not property_id:
-            flash('Title and property are required.', 'danger')
-            properties = db.execute('SELECT id, name FROM property ORDER BY name').fetchall()
-            vendors = db.execute('SELECT id, name FROM vendor ORDER BY name').fetchall()
+        new_data, error = project_form_input(user_id)
+        if error:
+            flash(error, 'danger')
+            properties, vendors = project_form_options(user_id)
             return render_template('projects/form.html', project=request.form,
                                    properties=properties, vendors=vendors)
-        cost_str = request.form.get('cost', '').strip()
-        cost = float(cost_str) if cost_str else None
-        vendor_id = request.form.get('vendor_id') or None
-        if vendor_id:
-            vendor_id = int(vendor_id)
 
-        new_data = {
-            'property_id': int(property_id),
-            'vendor_id': vendor_id,
-            'title': title,
-            'description': request.form.get('description', '').strip(),
-            'category': request.form.get('category', 'general'),
-            'status': request.form.get('status', 'planned'),
-            'cost': cost,
-            'date_start': request.form.get('date_start', '').strip() or None,
-            'date_end': request.form.get('date_end', '').strip() or None,
-            'priority': request.form.get('priority', 'medium'),
-            'notes': request.form.get('notes', '').strip(),
-        }
-        log_changes('project', id, project, new_data,
+        log_changes(user_id, 'project', id, project, new_data,
                      ['title', 'description', 'category', 'status', 'cost',
                       'date_start', 'date_end', 'priority', 'notes',
                       'vendor_id', 'property_id'])
@@ -585,18 +711,17 @@ def project_edit(id):
             '''UPDATE project SET property_id=?, vendor_id=?, title=?,
                description=?, category=?, status=?, cost=?, date_start=?,
                date_end=?, priority=?, notes=?, updated_at=CURRENT_TIMESTAMP
-               WHERE id=?''',
+               WHERE id=? AND user_id=?''',
             (new_data['property_id'], new_data['vendor_id'], new_data['title'],
              new_data['description'], new_data['category'], new_data['status'],
              new_data['cost'], new_data['date_start'], new_data['date_end'],
-             new_data['priority'], new_data['notes'], id)
+             new_data['priority'], new_data['notes'], id, user_id)
         )
         db.commit()
-        flash(f'Project "{title}" updated.', 'success')
+        flash(f'Project "{new_data["title"]}" updated.', 'success')
         return redirect(url_for('project_detail', id=id))
 
-    properties = db.execute('SELECT id, name FROM property ORDER BY name').fetchall()
-    vendors = db.execute('SELECT id, name FROM vendor ORDER BY name').fetchall()
+    properties, vendors = project_form_options(user_id)
     return render_template('projects/form.html', project=project,
                            properties=properties, vendors=vendors)
 
@@ -604,13 +729,14 @@ def project_edit(id):
 @app.route('/projects/<int:id>/delete', methods=['POST'])
 def project_delete(id):
     db = get_db()
-    project = db.execute('SELECT * FROM project WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    project = owned_project(id)
     if not project:
         abort(404)
     property_id = project['property_id']
-    db.execute('DELETE FROM project WHERE id = ?', (id,))
+    db.execute('DELETE FROM project WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
-    log_audit('project', id, 'deleted',
+    log_audit(user_id, 'project', id, 'deleted',
               summary=f'Project "{project["title"]}" deleted')
     flash(f'Project "{project["title"]}" deleted.', 'warning')
     return redirect(url_for('property_detail', id=property_id))
@@ -619,7 +745,8 @@ def project_delete(id):
 @app.route('/projects/<int:id>/status', methods=['POST'])
 def project_status_update(id):
     db = get_db()
-    project = db.execute('SELECT * FROM project WHERE id = ?', (id,)).fetchone()
+    user_id = current_user_id()
+    project = owned_project(id)
     if not project:
         abort(404)
     new_status = request.form.get('status')
@@ -627,12 +754,13 @@ def project_status_update(id):
         abort(400)
     old_status = project['status']
     if old_status != new_status:
-        log_audit('project', id, 'status_changed',
+        log_audit(user_id, 'project', id, 'status_changed',
                   field_name='status', old_value=old_status, new_value=new_status,
                   summary=f'Status changed from "{old_status}" to "{new_status}"')
         db.execute(
-            'UPDATE project SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?',
-            (new_status, id)
+            '''UPDATE project SET status=?, updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND user_id=?''',
+            (new_status, id, user_id)
         )
         db.commit()
         flash(f'Project status updated to {new_status.replace("_", " ").title()}.', 'success')
@@ -645,8 +773,8 @@ def project_status_update(id):
 def audit_log_view():
     db = get_db()
     entity_type = request.args.get('entity_type', '')
-    query = 'SELECT * FROM audit_log WHERE 1=1'
-    params = []
+    query = 'SELECT * FROM audit_log WHERE user_id = ?'
+    params = [current_user_id()]
     if entity_type:
         query += ' AND entity_type = ?'
         params.append(entity_type)

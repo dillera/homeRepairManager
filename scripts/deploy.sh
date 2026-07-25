@@ -52,6 +52,7 @@ INSTALL_ROOT="$(prompt "Install root directory" "/opt/apps")"
 APP_PORT="$(prompt "Gunicorn localhost port" "$DEFAULT_PORT")"
 SUPABASE_URL="$(prompt "Supabase project URL" "")"
 SUPABASE_ANON_KEY="$(prompt "Supabase anon public key" "")"
+LEGACY_OWNER_EMAIL="$(prompt "Email that claims pre-multi-user data (blank to disable)" "")"
 APP_DIR="$INSTALL_ROOT/$APP_NAME"
 RELEASE_DIR="$APP_DIR/current"
 INSTANCE_DIR="$APP_DIR/instance"
@@ -104,7 +105,8 @@ fi
 ENVIRONMENT_FILE="$APP_DIR/environment"
 ENVIRONMENT_CONTENT="SECRET_KEY=$(sudo cat "$SECRET_KEY_FILE")
 SUPABASE_URL=$SUPABASE_URL
-SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
+SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
+LEGACY_OWNER_EMAIL=$LEGACY_OWNER_EMAIL"
 if [[ -f "$ENVIRONMENT_FILE" ]]; then
     if confirm "$ENVIRONMENT_FILE already exists. Replace it with current deployment values?"; then
         printf '%s\n' "$ENVIRONMENT_CONTENT" | sudo tee "$ENVIRONMENT_FILE" >/dev/null
