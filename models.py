@@ -1,3 +1,5 @@
+import calendar
+import datetime
 import sqlite3
 import os
 from flask import g
@@ -5,7 +7,8 @@ from flask import g
 
 # Every table that holds tenant-owned rows. Each carries a user_id column that
 # scopes the row to a single signed-in user.
-TENANT_TABLES = ('property', 'vendor', 'project', 'audit_log')
+TENANT_TABLES = ('property', 'vendor', 'project', 'audit_log',
+                 'maintenance', 'maintenance_visit', 'attachment')
 
 
 def get_db():
@@ -107,6 +110,56 @@ def claim_unowned_rows(user_id):
     return claimed
 
 
+def add_months(iso_date, months):
+    """Advance an ISO date by whole months, clamping to the end of the month.
+
+    Servicing on the 31st and repeating monthly lands on the 30th, the 28th,
+    and so on, rather than overflowing into the following month.
+    """
+    if not iso_date or not months:
+        return None
+    try:
+        moment = datetime.date.fromisoformat(str(iso_date)[:10])
+    except ValueError:
+        return None
+
+    total = moment.month - 1 + int(months)
+    year = moment.year + total // 12
+    month = total % 12 + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day).isoformat()
+
+
+def recompute_next_due(user_id, maintenance_id):
+    """Set next_due from the most recent visit, or clear it for as-needed items."""
+    db = get_db()
+    item = db.execute(
+        'SELECT interval_months FROM maintenance WHERE id = ? AND user_id = ?',
+        (maintenance_id, user_id)
+    ).fetchone()
+    if not item:
+        return None
+
+    latest = db.execute(
+        '''SELECT date_performed FROM maintenance_visit
+           WHERE maintenance_id = ? AND user_id = ?
+           ORDER BY date_performed DESC LIMIT 1''',
+        (maintenance_id, user_id)
+    ).fetchone()
+
+    next_due = None
+    if item['interval_months'] and latest:
+        next_due = add_months(latest['date_performed'], item['interval_months'])
+
+    db.execute(
+        '''UPDATE maintenance SET next_due = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND user_id = ?''',
+        (next_due, maintenance_id, user_id)
+    )
+    db.commit()
+    return next_due
+
+
 def log_audit(user_id, entity_type, entity_id, action, field_name=None,
               old_value=None, new_value=None, summary=None):
     db = get_db()
@@ -190,6 +243,56 @@ CREATE TABLE IF NOT EXISTS project (
     FOREIGN KEY (vendor_id) REFERENCES vendor(id) ON DELETE SET NULL
 );
 
+-- Recurring upkeep that is not a project: an HVAC service, yard work, gutter
+-- clearing. Carries a cadence and accumulates visits.
+CREATE TABLE IF NOT EXISTS maintenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES app_user(id),
+    property_id INTEGER NOT NULL,
+    vendor_id INTEGER,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    description TEXT,
+    -- NULL means as-needed: tracked, but never falls due.
+    interval_months INTEGER,
+    next_due TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    notes TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (property_id) REFERENCES property(id) ON DELETE CASCADE,
+    FOREIGN KEY (vendor_id) REFERENCES vendor(id) ON DELETE SET NULL
+);
+
+-- One completed visit against a maintenance item.
+CREATE TABLE IF NOT EXISTS maintenance_visit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES app_user(id),
+    maintenance_id INTEGER NOT NULL,
+    vendor_id INTEGER,
+    date_performed TEXT NOT NULL,
+    cost REAL,
+    notes TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (maintenance_id) REFERENCES maintenance(id) ON DELETE CASCADE,
+    FOREIGN KEY (vendor_id) REFERENCES vendor(id) ON DELETE SET NULL
+);
+
+-- Files kept against a project or a maintenance item. Keyed the way audit_log
+-- is, so a further record type costs a string rather than a table.
+CREATE TABLE IF NOT EXISTS attachment (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES app_user(id),
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'other',
+    filename TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    content_type TEXT,
+    size_bytes INTEGER,
+    uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT REFERENCES app_user(id),
@@ -210,4 +313,9 @@ CREATE INDEX IF NOT EXISTS idx_vendor_user ON vendor(user_id);
 CREATE INDEX IF NOT EXISTS idx_project_user ON project(user_id);
 CREATE INDEX IF NOT EXISTS idx_project_property ON project(user_id, property_id);
 CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_maintenance_user ON maintenance(user_id);
+CREATE INDEX IF NOT EXISTS idx_maintenance_due ON maintenance(user_id, active, next_due);
+CREATE INDEX IF NOT EXISTS idx_visit_maintenance ON maintenance_visit(user_id, maintenance_id);
+CREATE INDEX IF NOT EXISTS idx_attachment_entity
+    ON attachment(user_id, entity_type, entity_id);
 '''

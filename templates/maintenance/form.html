@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit' if item and item['id'] else 'New' }} Maintenance - HomeRepairManager{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h2 class="mb-4">
+            <i class="bi bi-arrow-repeat me-2"></i>{{ 'Edit' if item and item['id'] else 'New' }} Maintenance
+        </h2>
+
+        <div class="card shadow-sm">
+            <div class="card-body">
+                <form method="POST">
+                    <div class="mb-3">
+                        <label class="form-label">Title <span class="text-danger">*</span></label>
+                        <input type="text" name="title" class="form-control" required
+                               placeholder="HVAC service check"
+                               value="{{ item['title'] if item else '' }}">
+                    </div>
+
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-6">
+                            <label class="form-label">Property <span class="text-danger">*</span></label>
+                            <select name="property_id" class="form-select" required>
+                                <option value="">Choose...</option>
+                                {% for prop in properties %}
+                                <option value="{{ prop['id'] }}"
+                                    {% if item and item['property_id'] | string == prop['id'] | string %}selected
+                                    {% elif pre_property == prop['id'] | string %}selected{% endif %}>
+                                    {{ prop['name'] }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">Usual vendor</label>
+                            <select name="vendor_id" class="form-select">
+                                <option value="">None</option>
+                                {% for vendor in vendors %}
+                                <option value="{{ vendor['id'] }}"
+                                    {% if item and item['vendor_id'] | string == vendor['id'] | string %}selected{% endif %}>
+                                    {{ vendor['name'] }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">Suggested when logging a visit; can be changed each time.</div>
+                        </div>
+                    </div>
+
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-6">
+                            <label class="form-label">Category</label>
+                            <select name="category" class="form-select">
+                                {% for value, label, icon in categories %}
+                                <option value="{{ value }}"
+                                    {% if item and item['category'] == value %}selected
+                                    {% elif not item and value == 'general' %}selected{% endif %}>
+                                    {{ label }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">How often</label>
+                            <select name="interval_months" class="form-select">
+                                <option value="">As needed &mdash; never falls due</option>
+                                {% for months, label in intervals %}
+                                <option value="{{ months }}"
+                                    {% if item and item['interval_months'] | string == months | string %}selected{% endif %}>
+                                    {{ label }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+
+                    {% if not (item and item['id']) %}
+                    <div class="mb-3">
+                        <label class="form-label">First due</label>
+                        <input type="date" name="start_date" class="form-control">
+                        <div class="form-text">
+                            Leave blank to start from today. After that, the due date follows
+                            the last logged visit.
+                        </div>
+                    </div>
+                    {% endif %}
+
+                    <div class="mb-3">
+                        <label class="form-label">Description</label>
+                        <textarea name="description" class="form-control" rows="2"
+                                  placeholder="What the work involves">{{ item['description'] if item else '' }}</textarea>
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label">Notes</label>
+                        <textarea name="notes" class="form-control" rows="2">{{ item['notes'] if item else '' }}</textarea>
+                    </div>
+
+                    <div class="form-check mb-4">
+                        <input class="form-check-input" type="checkbox" name="active" value="1"
+                               id="activeCheck" {% if not item or item['active'] %}checked{% endif %}>
+                        <label class="form-check-label" for="activeCheck">
+                            Active &mdash; uncheck to pause without deleting the history
+                        </label>
+                    </div>
+
+                    <div class="d-flex gap-2">
+                        <button type="submit" class="btn btn-primary">
+                            <i class="bi bi-check-lg me-1"></i>Save
+                        </button>
+                        <a href="{{ url_for('maintenance_detail', id=item['id']) if item and item['id'] else url_for('maintenance_list') }}"
+                           class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

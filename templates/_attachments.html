@@ -1,0 +1,63 @@
+{# Files for one record. Expects: entity_type, entity_id, files #}
+<div class="card shadow-sm mb-4">
+    <div class="card-header bg-white d-flex justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-paperclip me-2"></i>Attachments</h5>
+        <span class="badge bg-light text-dark">{{ files | length }}</span>
+    </div>
+
+    <div class="card-body p-0">
+        {% if files %}
+        <div class="list-group list-group-flush">
+            {% for file in files %}
+            <div class="list-group-item d-flex justify-content-between align-items-center">
+                <div class="text-truncate me-2">
+                    <a href="{{ url_for('attachment_download', id=file['id']) }}"
+                       class="text-decoration-none">
+                        <i class="bi bi-file-earmark me-1"></i>{{ file['filename'] }}
+                    </a>
+                    <div class="small text-muted">
+                        <span class="badge bg-light text-dark">{{ file['kind'] | title }}</span>
+                        {{ human_size(file['size_bytes']) }}
+                        &middot; {{ file['uploaded_at'] | pretty_datetime }}
+                    </div>
+                </div>
+                <form method="POST" action="{{ url_for('attachment_delete', id=file['id']) }}"
+                      data-confirm="Remove this attachment? This cannot be undone.">
+                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Remove">
+                        <i class="bi bi-trash"></i>
+                    </button>
+                </form>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="text-center py-3 text-muted">
+            <small>No quotes, invoices, or photos attached yet.</small>
+        </div>
+        {% endif %}
+    </div>
+
+    <div class="card-footer bg-white">
+        <form method="POST"
+              action="{{ url_for('attachment_upload', entity_type=entity_type, entity_id=entity_id) }}"
+              enctype="multipart/form-data" class="row g-2 align-items-end">
+            <div class="col-sm-6">
+                <label class="form-label small text-muted mb-1">File</label>
+                <input type="file" name="file" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-sm-4">
+                <label class="form-label small text-muted mb-1">Type</label>
+                <select name="kind" class="form-select form-select-sm">
+                    {% for kind in attachment_kinds %}
+                    <option value="{{ kind }}">{{ kind | title }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-sm-2 d-grid">
+                <button type="submit" class="btn btn-sm btn-primary">
+                    <i class="bi bi-upload me-1"></i>Add
+                </button>
+            </div>
+        </form>
+    </div>
+</div>

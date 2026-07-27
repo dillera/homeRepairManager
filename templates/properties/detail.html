@@ -81,6 +81,11 @@
         </button>
     </li>
     <li class="nav-item">
+        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#maintenance-tab">
+            <i class="bi bi-arrow-repeat me-1"></i>Maintenance ({{ maintenance | length }})
+        </button>
+    </li>
+    <li class="nav-item">
         <button class="nav-link" data-bs-toggle="tab" data-bs-target="#history-tab">
             <i class="bi bi-clock-history me-1"></i>History ({{ audit | length }})
         </button>
@@ -155,6 +160,47 @@
             <a href="{{ url_for('project_create', property_id=prop['id']) }}" class="btn btn-primary btn-sm">
                 <i class="bi bi-plus-circle me-1"></i>Add First Project
             </a>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- Maintenance Tab -->
+    <div class="tab-pane fade" id="maintenance-tab">
+        <div class="d-flex justify-content-end mb-3">
+            <a href="{{ url_for('maintenance_create', property_id=prop['id']) }}" class="btn btn-sm btn-primary">
+                <i class="bi bi-plus-lg me-1"></i>New Maintenance
+            </a>
+        </div>
+        {% if maintenance %}
+        <div class="list-group shadow-sm">
+            {% for m in maintenance %}
+            {% set state = due_state(m['next_due']) %}
+            <a href="{{ url_for('maintenance_detail', id=m['id']) }}"
+               class="list-group-item list-group-item-action d-flex justify-content-between align-items-center{% if not m['active'] %} opacity-50{% endif %}">
+                <div>
+                    <i class="bi {{ category_map[m['category']][1] }} me-2"></i>
+                    <span class="fw-semibold">{{ m['title'] }}</span>
+                    <div class="small text-muted ms-4">
+                        {% if m['interval_months'] %}
+                        {{ interval_labels.get(m['interval_months'], m['interval_months'] ~ ' months') }}
+                        {% else %}As needed{% endif %}
+                        {% if m['last_visit'] %} &middot; last {{ m['last_visit'] | pretty_date }}{% endif %}
+                        {% if m['vendor_name'] %} &middot; {{ m['vendor_name'] }}{% endif %}
+                    </div>
+                </div>
+                {% if m['next_due'] %}
+                <span class="badge bg-{{ 'danger' if state == 'overdue' else 'warning text-dark' if state == 'soon' else 'light text-dark' }}">
+                    {{ m['next_due'] | pretty_date }}
+                </span>
+                {% endif %}
+            </a>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="card shadow-sm">
+            <div class="card-body text-center py-4 text-muted">
+                <small>No maintenance tracked for this property yet.</small>
+            </div>
         </div>
         {% endif %}
     </div>

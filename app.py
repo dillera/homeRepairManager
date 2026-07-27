@@ -1,10 +1,12 @@
 from flask import (Flask, render_template, request, redirect,
-                     url_for, flash, abort, session, g)
+                     url_for, flash, abort, session, g, send_file)
 from werkzeug.middleware.proxy_fix import ProxyFix
+import attachments as attachment_store
+from attachments import AttachmentError
 from auth import (AuthConfigError, AuthExchangeError, SupabaseAuthService,
                   generate_code_verifier)
 from models import (claim_unowned_rows, ensure_user, get_db, init_db,
-                    log_audit, log_changes, record_login)
+                    log_audit, log_changes, record_login, recompute_next_due)
 from datetime import datetime
 from urllib.parse import urlsplit
 import os
@@ -30,6 +32,9 @@ app.config['SESSION_COOKIE_SECURE'] = os.environ.get(
     'SESSION_COOKIE_SECURE', '0'
 ) == '1'
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+# Rejected by Werkzeug before the request body is read, so an oversized upload
+# never reaches disk.
+app.config['MAX_CONTENT_LENGTH'] = attachment_store.MAX_BYTES
 
 init_db(app)
 auth_service = SupabaseAuthService()
@@ -102,6 +107,22 @@ PRIORITY_COLORS = {
 
 CATEGORY_MAP = {c[0]: (c[1], c[2]) for c in CATEGORIES}
 
+# Cadences offered for maintenance. None means as-needed: tracked, never due.
+INTERVALS = [
+    (1, 'Monthly'),
+    (3, 'Quarterly'),
+    (6, 'Every 6 months'),
+    (12, 'Annually'),
+    (24, 'Every 2 years'),
+]
+INTERVAL_MONTHS = {months for months, _ in INTERVALS}
+INTERVAL_LABELS = dict(INTERVALS)
+
+ATTACHMENT_KINDS = attachment_store.KINDS
+# Record types that can hold files. Anything else is rejected outright rather
+# than trusted from the URL.
+ATTACHABLE = {'project': 'project_detail', 'maintenance': 'maintenance_detail'}
+
 
 @app.context_processor
 def inject_constants():
@@ -112,8 +133,29 @@ def inject_constants():
         status_colors=STATUS_COLORS,
         priority_colors=PRIORITY_COLORS,
         category_map=CATEGORY_MAP,
+        intervals=INTERVALS,
+        interval_labels=INTERVAL_LABELS,
+        attachment_kinds=ATTACHMENT_KINDS,
+        human_size=attachment_store.human_size,
+        due_state=due_state,
         current_user=session.get('user'),
     )
+
+
+def due_state(next_due):
+    """How a maintenance item's due date should read: overdue, soon, or fine."""
+    if not next_due:
+        return ''
+    try:
+        due = datetime.fromisoformat(str(next_due)[:10]).date()
+    except (ValueError, TypeError):
+        return ''
+    days = (due - datetime.now().date()).days
+    if days < 0:
+        return 'overdue'
+    if days <= 30:
+        return 'soon'
+    return 'ok'
 
 
 # --- Tenancy helpers ---
@@ -145,6 +187,56 @@ def owned_project(id):
         'SELECT * FROM project WHERE id = ? AND user_id = ?',
         (id, current_user_id())
     ).fetchone()
+
+
+def owned_maintenance(id):
+    return get_db().execute(
+        'SELECT * FROM maintenance WHERE id = ? AND user_id = ?',
+        (id, current_user_id())
+    ).fetchone()
+
+
+def owned_entity(entity_type, entity_id):
+    """The project or maintenance item a file is being attached to."""
+    if entity_type == 'project':
+        return owned_project(entity_id)
+    if entity_type == 'maintenance':
+        return owned_maintenance(entity_id)
+    return None
+
+
+def attachments_for(entity_type, entity_id):
+    return get_db().execute(
+        '''SELECT * FROM attachment
+           WHERE user_id = ? AND entity_type = ? AND entity_id = ?
+           ORDER BY uploaded_at DESC''',
+        (current_user_id(), entity_type, entity_id)
+    ).fetchall()
+
+
+def purge_attachments(user_id, entity_type, entity_ids):
+    """Delete rows and files for records that are going away.
+
+    Attachments are keyed by type and id rather than by foreign key, so the
+    database will not cascade them; deleting a record has to say so.
+    """
+    if not entity_ids:
+        return
+    db = get_db()
+    placeholders = ','.join('?' for _ in entity_ids)
+    rows = db.execute(
+        f'''SELECT id, stored_name FROM attachment
+            WHERE user_id = ? AND entity_type = ? AND entity_id IN ({placeholders})''',
+        (user_id, entity_type, *entity_ids)
+    ).fetchall()
+    for row in rows:
+        attachment_store.remove(app.instance_path, user_id, row['stored_name'])
+    db.execute(
+        f'''DELETE FROM attachment
+            WHERE user_id = ? AND entity_type = ? AND entity_id IN ({placeholders})''',
+        (user_id, entity_type, *entity_ids)
+    )
+    db.commit()
 
 
 def parse_int(value):
@@ -369,9 +461,21 @@ def dashboard():
         SELECT * FROM audit_log WHERE user_id = ?
         ORDER BY timestamp DESC LIMIT 10
     ''', (user_id,)).fetchall()
+    # Anything overdue or falling due within the month, soonest first.
+    due_maintenance = db.execute('''
+        SELECT m.*, pr.name as property_name, v.name as vendor_name
+        FROM maintenance m
+        JOIN property pr ON m.property_id = pr.id
+        LEFT JOIN vendor v ON m.vendor_id = v.id
+        WHERE m.user_id = ? AND m.active = 1 AND m.next_due IS NOT NULL
+          AND m.next_due <= date('now', '+30 days')
+        ORDER BY m.next_due
+    ''', (user_id,)).fetchall()
+    stats['due'] = len(due_maintenance)
     return render_template('index.html', stats=stats,
                            recent_projects=recent_projects,
                            active_projects=active_projects,
+                           due_maintenance=due_maintenance,
                            recent_audit=recent_audit)
 
 
@@ -450,9 +554,20 @@ def property_detail(id):
         OR (a.entity_type = 'property' AND a.entity_id = ?))
         ORDER BY a.timestamp DESC LIMIT 50
     ''', (user_id, id, user_id, id)).fetchall()
+    maintenance = db.execute('''
+        SELECT m.*, v.name as vendor_name,
+            (SELECT MAX(date_performed) FROM maintenance_visit mv
+             WHERE mv.maintenance_id = m.id AND mv.user_id = m.user_id) as last_visit
+        FROM maintenance m
+        LEFT JOIN vendor v ON m.vendor_id = v.id
+        WHERE m.property_id = ? AND m.user_id = ?
+        ORDER BY m.active DESC,
+            CASE WHEN m.next_due IS NULL THEN 1 ELSE 0 END, m.next_due, m.title
+    ''', (id, user_id)).fetchall()
     total_spend = sum(p['cost'] for p in projects if p['cost'])
     return render_template('properties/detail.html', prop=prop,
                            projects=projects, audit=audit,
+                           maintenance=maintenance,
                            total_spend=total_spend)
 
 
@@ -500,6 +615,15 @@ def property_delete(id):
     prop = owned_property(id)
     if not prop:
         abort(404)
+    # Projects and maintenance items cascade with the property, but their files
+    # are keyed by type and id rather than by foreign key, so collect them
+    # before the rows that name them disappear.
+    child_projects = [r['id'] for r in db.execute(
+        'SELECT id FROM project WHERE property_id = ? AND user_id = ?', (id, user_id))]
+    child_maintenance = [r['id'] for r in db.execute(
+        'SELECT id FROM maintenance WHERE property_id = ? AND user_id = ?', (id, user_id))]
+    purge_attachments(user_id, 'project', child_projects)
+    purge_attachments(user_id, 'maintenance', child_maintenance)
     db.execute('DELETE FROM property WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
     log_audit(user_id, 'property', id, 'deleted',
@@ -767,7 +891,8 @@ def project_detail(id):
         WHERE user_id = ? AND entity_type = 'project' AND entity_id = ?
         ORDER BY timestamp DESC
     ''', (user_id, id)).fetchall()
-    return render_template('projects/detail.html', project=project, audit=audit)
+    return render_template('projects/detail.html', project=project, audit=audit,
+                           files=attachments_for('project', id))
 
 
 @app.route('/projects/<int:id>/edit', methods=['GET', 'POST'])
@@ -816,6 +941,7 @@ def project_delete(id):
     if not project:
         abort(404)
     property_id = project['property_id']
+    purge_attachments(user_id, 'project', [id])
     db.execute('DELETE FROM project WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
     log_audit(user_id, 'project', id, 'deleted',
@@ -849,6 +975,384 @@ def project_status_update(id):
     return redirect(local_referrer() or url_for('project_detail', id=id))
 
 
+# --- Maintenance ---
+
+def maintenance_form_options(user_id):
+    db = get_db()
+    return (
+        db.execute('SELECT id, name FROM property WHERE user_id = ? ORDER BY name',
+                   (user_id,)).fetchall(),
+        db.execute('SELECT id, name FROM vendor WHERE user_id = ? ORDER BY name',
+                   (user_id,)).fetchall(),
+    )
+
+
+def maintenance_form_input(user_id):
+    """Validate submitted maintenance fields, returning (data, error)."""
+    title = request.form.get('title', '').strip()
+    property_id = parse_int(request.form.get('property_id'))
+    if not title or property_id is None:
+        return None, 'Title and property are required.'
+    if not owned_property(property_id):
+        return None, 'Select a valid property.'
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        return None, 'Select a valid vendor.'
+
+    interval_months = parse_int(request.form.get('interval_months'))
+    if interval_months is not None and interval_months not in INTERVAL_MONTHS:
+        return None, 'Select a valid schedule.'
+
+    category = request.form.get('category', 'general')
+    if category not in CATEGORY_MAP:
+        return None, 'Select a valid category.'
+
+    return {
+        'property_id': property_id,
+        'vendor_id': vendor_id,
+        'title': title,
+        'category': category,
+        'description': request.form.get('description', '').strip(),
+        'interval_months': interval_months,
+        'active': 1 if request.form.get('active', '1') == '1' else 0,
+        'notes': request.form.get('notes', '').strip(),
+    }, None
+
+
+@app.route('/maintenance')
+def maintenance_list():
+    db = get_db()
+    user_id = current_user_id()
+    property_filter = parse_int(request.args.get('property_id'))
+
+    query = '''
+        SELECT m.*, pr.name as property_name, v.name as vendor_name,
+            (SELECT COUNT(*) FROM maintenance_visit mv
+             WHERE mv.maintenance_id = m.id AND mv.user_id = m.user_id) as visit_count,
+            (SELECT MAX(date_performed) FROM maintenance_visit mv
+             WHERE mv.maintenance_id = m.id AND mv.user_id = m.user_id) as last_visit
+        FROM maintenance m
+        JOIN property pr ON m.property_id = pr.id
+        LEFT JOIN vendor v ON m.vendor_id = v.id
+        WHERE m.user_id = ?
+    '''
+    params = [user_id]
+    if property_filter is not None:
+        query += ' AND m.property_id = ?'
+        params.append(property_filter)
+    # Active first, then whatever falls due soonest. Items with no schedule
+    # sort last rather than ahead of everything.
+    query += '''
+        ORDER BY m.active DESC,
+            CASE WHEN m.next_due IS NULL THEN 1 ELSE 0 END,
+            m.next_due, m.title
+    '''
+    items = db.execute(query, params).fetchall()
+    properties = db.execute(
+        'SELECT id, name FROM property WHERE user_id = ? ORDER BY name', (user_id,)
+    ).fetchall()
+    return render_template('maintenance/list.html', items=items,
+                           properties=properties,
+                           property_filter=request.args.get('property_id', ''))
+
+
+@app.route('/maintenance/new', methods=['GET', 'POST'])
+def maintenance_create():
+    db = get_db()
+    user_id = current_user_id()
+    if request.method == 'POST':
+        data, error = maintenance_form_input(user_id)
+        if error:
+            flash(error, 'danger')
+            properties, vendors = maintenance_form_options(user_id)
+            return render_template('maintenance/form.html', item=request.form,
+                                   properties=properties, vendors=vendors)
+
+        # A schedule with no visit yet falls due from today, so a new item does
+        # not sit with an empty due date until someone logs work.
+        next_due = None
+        if data['interval_months']:
+            start = request.form.get('start_date', '').strip() or datetime.now().date().isoformat()
+            next_due = start
+
+        cursor = db.execute(
+            '''INSERT INTO maintenance (user_id, property_id, vendor_id, title,
+               category, description, interval_months, next_due, active, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (user_id, data['property_id'], data['vendor_id'], data['title'],
+             data['category'], data['description'], data['interval_months'],
+             next_due, data['active'], data['notes'])
+        )
+        db.commit()
+        log_audit(user_id, 'maintenance', cursor.lastrowid, 'created',
+                  summary=f'Maintenance "{data["title"]}" created')
+        flash(f'Maintenance "{data["title"]}" created.', 'success')
+        return redirect(url_for('maintenance_detail', id=cursor.lastrowid))
+
+    properties, vendors = maintenance_form_options(user_id)
+    return render_template('maintenance/form.html', item=None,
+                           properties=properties, vendors=vendors,
+                           pre_property=request.args.get('property_id', ''))
+
+
+@app.route('/maintenance/<int:id>')
+def maintenance_detail(id):
+    db = get_db()
+    user_id = current_user_id()
+    item = db.execute('''
+        SELECT m.*, pr.name as property_name, v.name as vendor_name
+        FROM maintenance m
+        JOIN property pr ON m.property_id = pr.id
+        LEFT JOIN vendor v ON m.vendor_id = v.id
+        WHERE m.id = ? AND m.user_id = ?
+    ''', (id, user_id)).fetchone()
+    if not item:
+        abort(404)
+
+    visits = db.execute('''
+        SELECT mv.*, v.name as vendor_name
+        FROM maintenance_visit mv
+        LEFT JOIN vendor v ON mv.vendor_id = v.id
+        WHERE mv.maintenance_id = ? AND mv.user_id = ?
+        ORDER BY mv.date_performed DESC, mv.id DESC
+    ''', (id, user_id)).fetchall()
+    vendors = db.execute(
+        'SELECT id, name FROM vendor WHERE user_id = ? ORDER BY name', (user_id,)
+    ).fetchall()
+    audit = db.execute('''
+        SELECT * FROM audit_log
+        WHERE user_id = ? AND entity_type = 'maintenance' AND entity_id = ?
+        ORDER BY timestamp DESC LIMIT 50
+    ''', (user_id, id)).fetchall()
+
+    total_spend = sum(v['cost'] for v in visits if v['cost'])
+    return render_template('maintenance/detail.html', item=item, visits=visits,
+                           vendors=vendors, audit=audit,
+                           total_spend=total_spend,
+                           files=attachments_for('maintenance', id))
+
+
+@app.route('/maintenance/<int:id>/edit', methods=['GET', 'POST'])
+def maintenance_edit(id):
+    db = get_db()
+    user_id = current_user_id()
+    item = owned_maintenance(id)
+    if not item:
+        abort(404)
+    if request.method == 'POST':
+        data, error = maintenance_form_input(user_id)
+        if error:
+            flash(error, 'danger')
+            properties, vendors = maintenance_form_options(user_id)
+            return render_template('maintenance/form.html', item=request.form,
+                                   properties=properties, vendors=vendors)
+
+        log_changes(user_id, 'maintenance', id, item, data,
+                    ['title', 'category', 'description', 'interval_months',
+                     'active', 'notes', 'vendor_id', 'property_id'])
+        db.execute(
+            '''UPDATE maintenance SET property_id=?, vendor_id=?, title=?,
+               category=?, description=?, interval_months=?, active=?, notes=?,
+               updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND user_id=?''',
+            (data['property_id'], data['vendor_id'], data['title'],
+             data['category'], data['description'], data['interval_months'],
+             data['active'], data['notes'], id, user_id)
+        )
+        db.commit()
+        # The cadence may have changed, so the due date has to follow it.
+        recompute_next_due(user_id, id)
+        flash(f'Maintenance "{data["title"]}" updated.', 'success')
+        return redirect(url_for('maintenance_detail', id=id))
+
+    properties, vendors = maintenance_form_options(user_id)
+    return render_template('maintenance/form.html', item=item,
+                           properties=properties, vendors=vendors)
+
+
+@app.route('/maintenance/<int:id>/delete', methods=['POST'])
+def maintenance_delete(id):
+    db = get_db()
+    user_id = current_user_id()
+    item = owned_maintenance(id)
+    if not item:
+        abort(404)
+    purge_attachments(user_id, 'maintenance', [id])
+    db.execute('DELETE FROM maintenance WHERE id = ? AND user_id = ?', (id, user_id))
+    db.commit()
+    log_audit(user_id, 'maintenance', id, 'deleted',
+              summary=f'Maintenance "{item["title"]}" deleted')
+    flash(f'Maintenance "{item["title"]}" deleted.', 'warning')
+    return redirect(url_for('maintenance_list'))
+
+
+@app.route('/maintenance/<int:id>/visits', methods=['POST'])
+def maintenance_visit_create(id):
+    db = get_db()
+    user_id = current_user_id()
+    item = owned_maintenance(id)
+    if not item:
+        abort(404)
+
+    date_performed = request.form.get('date_performed', '').strip()
+    if not date_performed:
+        flash('A date is required to log a visit.', 'danger')
+        return redirect(url_for('maintenance_detail', id=id))
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        flash('Select a valid vendor.', 'danger')
+        return redirect(url_for('maintenance_detail', id=id))
+    # Falls back to the item's usual vendor when the form leaves it blank.
+    if vendor_id is None:
+        vendor_id = item['vendor_id']
+
+    cost_str = request.form.get('cost', '').strip()
+    try:
+        cost = float(cost_str) if cost_str else None
+    except ValueError:
+        flash('Cost must be a number.', 'danger')
+        return redirect(url_for('maintenance_detail', id=id))
+
+    db.execute(
+        '''INSERT INTO maintenance_visit
+           (user_id, maintenance_id, vendor_id, date_performed, cost, notes)
+           VALUES (?, ?, ?, ?, ?, ?)''',
+        (user_id, id, vendor_id, date_performed, cost,
+         request.form.get('notes', '').strip())
+    )
+    db.commit()
+    next_due = recompute_next_due(user_id, id)
+    log_audit(user_id, 'maintenance', id, 'visit_logged',
+              field_name='date_performed', new_value=date_performed,
+              summary=f'Visit logged for {date_performed}')
+
+    if next_due:
+        flash(f'Visit logged. Next due {next_due}.', 'success')
+    else:
+        flash('Visit logged.', 'success')
+    return redirect(url_for('maintenance_detail', id=id))
+
+
+@app.route('/maintenance/<int:id>/visits/<int:visit_id>/delete', methods=['POST'])
+def maintenance_visit_delete(id, visit_id):
+    db = get_db()
+    user_id = current_user_id()
+    if not owned_maintenance(id):
+        abort(404)
+    visit = db.execute(
+        '''SELECT * FROM maintenance_visit
+           WHERE id = ? AND maintenance_id = ? AND user_id = ?''',
+        (visit_id, id, user_id)
+    ).fetchone()
+    if not visit:
+        abort(404)
+
+    db.execute('DELETE FROM maintenance_visit WHERE id = ? AND user_id = ?',
+               (visit_id, user_id))
+    db.commit()
+    recompute_next_due(user_id, id)
+    log_audit(user_id, 'maintenance', id, 'visit_deleted',
+              summary=f'Visit of {visit["date_performed"]} deleted')
+    flash('Visit deleted.', 'warning')
+    return redirect(url_for('maintenance_detail', id=id))
+
+
+# --- Attachments ---
+
+@app.route('/attachments/<entity_type>/<int:entity_id>', methods=['POST'])
+def attachment_upload(entity_type, entity_id):
+    if entity_type not in ATTACHABLE:
+        abort(404)
+    user_id = current_user_id()
+    parent = owned_entity(entity_type, entity_id)
+    if not parent:
+        abort(404)
+
+    back = redirect(url_for(ATTACHABLE[entity_type], id=entity_id))
+    upload = request.files.get('file')
+    if not upload or not upload.filename:
+        flash('Choose a file to upload.', 'danger')
+        return back
+
+    kind = request.form.get('kind', 'other')
+    if kind not in ATTACHMENT_KINDS:
+        kind = 'other'
+
+    try:
+        stored = attachment_store.store(upload, app.instance_path, user_id)
+    except AttachmentError as exc:
+        flash(str(exc), 'danger')
+        return back
+
+    db = get_db()
+    db.execute(
+        '''INSERT INTO attachment (user_id, entity_type, entity_id, kind,
+           filename, stored_name, content_type, size_bytes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+        (user_id, entity_type, entity_id, kind, stored['filename'],
+         stored['stored_name'], stored['content_type'], stored['size_bytes'])
+    )
+    db.commit()
+    log_audit(user_id, entity_type, entity_id, 'attachment_added',
+              new_value=stored['filename'],
+              summary=f'{kind.title()} "{stored["filename"]}" attached')
+    flash(f'Attached "{stored["filename"]}".', 'success')
+    return back
+
+
+@app.route('/attachments/<int:id>/download')
+def attachment_download(id):
+    user_id = current_user_id()
+    row = get_db().execute(
+        'SELECT * FROM attachment WHERE id = ? AND user_id = ?', (id, user_id)
+    ).fetchone()
+    if not row:
+        abort(404)
+
+    try:
+        path = attachment_store.stored_path(app.instance_path, user_id,
+                                            row['stored_name'])
+    except AttachmentError:
+        abort(404)
+    if not os.path.exists(path):
+        abort(404)
+
+    # Only types known to be safe render in the page's origin; the rest
+    # download, so an unexpected file can never execute here.
+    inline = row['content_type'] in attachment_store.INLINE_TYPES
+    response = send_file(path, mimetype=row['content_type'],
+                         as_attachment=not inline,
+                         download_name=row['filename'])
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+@app.route('/attachments/<int:id>/delete', methods=['POST'])
+def attachment_delete(id):
+    user_id = current_user_id()
+    db = get_db()
+    row = db.execute(
+        'SELECT * FROM attachment WHERE id = ? AND user_id = ?', (id, user_id)
+    ).fetchone()
+    if not row:
+        abort(404)
+
+    attachment_store.remove(app.instance_path, user_id, row['stored_name'])
+    db.execute('DELETE FROM attachment WHERE id = ? AND user_id = ?', (id, user_id))
+    db.commit()
+    log_audit(user_id, row['entity_type'], row['entity_id'], 'attachment_removed',
+              old_value=row['filename'],
+              summary=f'Attachment "{row["filename"]}" removed')
+    flash(f'Removed "{row["filename"]}".', 'warning')
+
+    endpoint = ATTACHABLE.get(row['entity_type'])
+    if not endpoint:
+        return redirect(url_for('dashboard'))
+    return redirect(url_for(endpoint, id=row['entity_id']))
+
+
 # --- Audit Log ---
 
 @app.route('/audit')
@@ -872,6 +1376,13 @@ def audit_log_view():
 def not_found(e):
     return render_template('base.html', error_title='404',
                            error_message='Page not found.'), 404
+
+
+@app.errorhandler(413)
+def payload_too_large(e):
+    limit = attachment_store.MAX_BYTES // (1024 * 1024)
+    return render_template('base.html', error_title='413',
+                           error_message=f'That file is larger than {limit} MB.'), 413
 
 
 @app.errorhandler(500)

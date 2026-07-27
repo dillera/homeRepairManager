@@ -141,6 +141,10 @@
     </div>
 </div>
 
+{% with entity_type = 'project', entity_id = project['id'] %}
+{% include '_attachments.html' %}
+{% endwith %}
+
 <!-- Audit Timeline -->
 <div class="card shadow-sm">
     <div class="card-header bg-white">

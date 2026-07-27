@@ -38,6 +38,12 @@
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link {% if 'maintenance' in (request.endpoint or '') %}active{% endif %}"
+                           href="{{ url_for('maintenance_list') }}">
+                            <i class="bi bi-arrow-repeat me-1"></i>Maintenance
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link {% if 'vendor' in (request.endpoint or '') %}active{% endif %}"
                            href="{{ url_for('vendor_list') }}">
                             <i class="bi bi-people me-1"></i>Vendors
