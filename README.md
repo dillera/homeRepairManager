@@ -8,9 +8,24 @@ Installing it? See **[INSTALL.md](INSTALL.md)**.
 
 ## What it does
 
-Properties hold projects; projects optionally reference a vendor and carry
-status, category, priority, cost, and dates. Every create, edit, status change,
-and delete is recorded in a per-user audit log, field by field.
+Properties hold projects and maintenance items.
+
+A project carries status, category, priority, and dates, and a **work log** of
+what each contractor did: date, vendor, amount, and description. The project's
+cost is the sum of those entries rather than a figure kept by hand, so it cannot
+drift from what was actually paid.
+
+A maintenance item is recurring upkeep that is not a project — an HVAC service,
+gutter clearing — with a cadence and a history of visits. Its next due date is
+derived from the latest visit, and the dashboard surfaces anything overdue or
+due within thirty days.
+
+Files attach to a project, to a single work entry within it, or to a maintenance
+item, so a contractor's invoice can sit against that contractor's work rather
+than in one undifferentiated pile.
+
+Every create, edit, status change, and delete is recorded in a per-user audit
+log, field by field.
 
 ## Multi-tenancy
 

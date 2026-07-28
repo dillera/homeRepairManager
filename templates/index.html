@@ -102,8 +102,8 @@
                                 </small>
                             </div>
                             <div class="text-end">
-                                {% if p['cost'] %}
-                                <span class="fw-bold">{{ p['cost'] | currency }}</span><br>
+                                {% if p['actual_cost'] %}
+                                <span class="fw-bold">{{ p['actual_cost'] | currency }}</span><br>
                                 {% endif %}
                                 <span class="badge bg-{{ status_colors[p['status']] }}">
                                     {{ p['status'] | status_label }}

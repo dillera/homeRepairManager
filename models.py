@@ -7,7 +7,7 @@ from flask import g
 
 # Every table that holds tenant-owned rows. Each carries a user_id column that
 # scopes the row to a single signed-in user.
-TENANT_TABLES = ('property', 'vendor', 'project', 'audit_log',
+TENANT_TABLES = ('property', 'vendor', 'project', 'project_work', 'audit_log',
                  'maintenance', 'maintenance_visit', 'attachment')
 
 
@@ -30,11 +30,49 @@ def close_db(e=None):
 
 
 def init_schema(db):
-    """Create tables, add tenant columns to older databases, then index them."""
+    """Create tables, bring older databases up to date, then index them."""
     db.executescript(SCHEMA_SQL)
     migrate_tenant_columns(db)
+    migrate_project_cost_to_work(db)
     db.executescript(INDEX_SQL)
     db.commit()
+
+
+def migrate_project_cost_to_work(db):
+    """Turn each project's single cost figure into the first work entry.
+
+    A project's cost is now the sum of what its contractors were paid. Dropping
+    the old column without moving the number would make every existing project
+    read as nothing having been spent, so the figure becomes an entry first.
+
+    Idempotent: once the column is gone there is nothing left to move.
+    """
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(project)')}
+    if 'cost' not in columns:
+        return 0
+
+    rows = db.execute(
+        '''SELECT id, user_id, vendor_id, cost, date_start, date_end, created_at
+           FROM project WHERE cost IS NOT NULL AND cost != 0'''
+    ).fetchall()
+
+    for row in rows:
+        # Best available date for work that was never dated individually.
+        performed = (row['date_end'] or row['date_start']
+                     or str(row['created_at'] or '')[:10] or '')
+        db.execute(
+            '''INSERT INTO project_work (user_id, project_id, vendor_id,
+               date_performed, amount, description)
+               VALUES (?, ?, ?, ?, ?, ?)''',
+            (row['user_id'], row['id'], row['vendor_id'], performed, row['cost'],
+             'Recorded before the work log existed')
+        )
+
+    db.execute('ALTER TABLE project DROP COLUMN cost')
+    db.commit()
+    if rows:
+        print(f'Moved {len(rows)} project cost(s) into the work log.')
+    return len(rows)
 
 
 def migrate_tenant_columns(db):
@@ -243,6 +281,22 @@ CREATE TABLE IF NOT EXISTS project (
     FOREIGN KEY (vendor_id) REFERENCES vendor(id) ON DELETE SET NULL
 );
 
+-- One contractor's contribution to a project: who, when, how much. A project's
+-- cost is the sum of these rather than a figure kept by hand.
+CREATE TABLE IF NOT EXISTS project_work (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES app_user(id),
+    project_id INTEGER NOT NULL,
+    vendor_id INTEGER,
+    date_performed TEXT NOT NULL,
+    amount REAL,
+    description TEXT,
+    notes TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE,
+    FOREIGN KEY (vendor_id) REFERENCES vendor(id) ON DELETE SET NULL
+);
+
 -- Recurring upkeep that is not a project: an HVAC service, yard work, gutter
 -- clearing. Carries a cadence and accumulates visits.
 CREATE TABLE IF NOT EXISTS maintenance (
@@ -313,6 +367,7 @@ CREATE INDEX IF NOT EXISTS idx_vendor_user ON vendor(user_id);
 CREATE INDEX IF NOT EXISTS idx_project_user ON project(user_id);
 CREATE INDEX IF NOT EXISTS idx_project_property ON project(user_id, property_id);
 CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_work_project ON project_work(user_id, project_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_user ON maintenance(user_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_due ON maintenance(user_id, active, next_due);
 CREATE INDEX IF NOT EXISTS idx_visit_maintenance ON maintenance_visit(user_id, maintenance_id);

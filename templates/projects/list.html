@@ -79,8 +79,8 @@
                         {% if p['date_start'] and p['date_end'] %} &mdash; {% endif %}
                         {% if p['date_end'] %}{{ p['date_end'] | pretty_date }}{% endif %}
                     </small>
-                    {% if p['cost'] %}
-                    <span class="fw-bold">{{ p['cost'] | currency }}</span>
+                    {% if p['actual_cost'] %}
+                    <span class="fw-bold">{{ p['actual_cost'] | currency }}</span>
                     {% endif %}
                 </div>
             </div>

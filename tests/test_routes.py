@@ -36,7 +36,6 @@ def create_project(client, property_id, vendor_id=None, title='Replace Furnace')
             'description': 'Install replacement furnace',
             'category': 'hvac',
             'status': 'planned',
-            'cost': '4200.50',
             'date_start': '2026-06-01',
             'date_end': '',
             'priority': 'high',
@@ -143,7 +142,8 @@ def test_project_create_filter_detail_edit_status_and_delete(client, db):
 
     assert create_response.status_code == 302
     assert project['title'] == 'Replace Furnace'
-    assert project['cost'] == 4200.50
+    # Cost is no longer a field on the project; it comes from the work log.
+    assert 'cost' not in project.keys()
 
     list_response = client.get('/projects?status=planned&category=hvac')
     assert list_response.status_code == 200
@@ -162,7 +162,6 @@ def test_project_create_filter_detail_edit_status_and_delete(client, db):
             'description': 'Expanded scope',
             'category': 'hvac',
             'status': 'in_progress',
-            'cost': '5000',
             'date_start': '2026-06-01',
             'date_end': '2026-06-03',
             'priority': 'urgent',

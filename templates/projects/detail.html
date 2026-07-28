@@ -88,8 +88,9 @@
                         <p class="mb-0">{{ project['date_end'] | pretty_date }}</p>
                     </div>
                     <div class="col-sm-6">
-                        <label class="form-label text-muted small">Cost</label>
-                        <p class="mb-0 fs-5 fw-bold">{{ project['cost'] | currency }}</p>
+                        <label class="form-label text-muted small">Total cost</label>
+                        <p class="mb-0 fs-5 fw-bold">{{ project['actual_cost'] | currency }}</p>
+                        <small class="text-muted">Sum of the work log below</small>
                     </div>
                     <div class="col-sm-6">
                         <label class="form-label text-muted small">Created</label>
@@ -138,6 +139,149 @@
                 </a>
             </div>
         </div>
+    </div>
+</div>
+
+
+<!-- Work log -->
+<div class="card shadow-sm mb-4" id="work">
+    <div class="card-header bg-white d-flex justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-hammer me-2"></i>Work log</h5>
+        <span class="text-muted small">
+            {{ work | length }} entr{{ 'y' if work | length == 1 else 'ies' }}
+            &middot; <span class="fw-bold">{{ project['actual_cost'] | currency }}</span> total
+        </span>
+    </div>
+
+    <div class="card-body p-0">
+        {% if work %}
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th>Date</th>
+                        <th>Contractor</th>
+                        <th>Work</th>
+                        <th class="text-end">Amount</th>
+                        <th class="text-end">Files</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in work %}
+                    {% set entry_files = work_files.get(entry['id'], []) %}
+                    <tr>
+                        <td class="text-nowrap">{{ entry['date_performed'] | pretty_date }}</td>
+                        <td>{{ entry['vendor_name'] or '--' }}</td>
+                        <td>
+                            {{ entry['description'] or '' }}
+                            {% if entry['notes'] %}
+                            <div class="small text-muted">{{ entry['notes'] }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="text-end fw-semibold">{{ entry['amount'] | currency }}</td>
+                        <td class="text-end">
+                            <button class="btn btn-sm btn-outline-secondary" type="button"
+                                    data-bs-toggle="collapse" data-bs-target="#files-{{ entry['id'] }}"
+                                    title="Quotes and invoices for this work">
+                                <i class="bi bi-paperclip"></i>
+                                {% if entry_files %}<span class="ms-1">{{ entry_files | length }}</span>{% endif %}
+                            </button>
+                        </td>
+                        <td class="text-end">
+                            <form method="POST"
+                                  action="{{ url_for('project_work_delete', id=project['id'], work_id=entry['id']) }}"
+                                  data-confirm="Delete this work entry and any files attached to it?">
+                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete entry">
+                                    <i class="bi bi-trash"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    <tr class="collapse" id="files-{{ entry['id'] }}">
+                        <td colspan="6" class="bg-light">
+                            {% if entry_files %}
+                            <ul class="list-unstyled mb-2">
+                                {% for file in entry_files %}
+                                <li class="d-flex justify-content-between align-items-center py-1">
+                                    <a href="{{ url_for('attachment_download', id=file['id']) }}"
+                                       class="text-decoration-none">
+                                        <i class="bi bi-file-earmark me-1"></i>{{ file['filename'] }}
+                                        <span class="badge bg-secondary ms-1">{{ file['kind'] | title }}</span>
+                                        <small class="text-muted ms-1">{{ human_size(file['size_bytes']) }}</small>
+                                    </a>
+                                    <form method="POST" action="{{ url_for('attachment_delete', id=file['id']) }}"
+                                          data-confirm="Remove this file?">
+                                        <button type="submit" class="btn btn-sm btn-link text-danger p-0">Remove</button>
+                                    </form>
+                                </li>
+                                {% endfor %}
+                            </ul>
+                            {% else %}
+                            <p class="small text-muted mb-2">No quote or invoice attached to this work yet.</p>
+                            {% endif %}
+
+                            <form method="POST"
+                                  action="{{ url_for('attachment_upload', entity_type='project_work', entity_id=entry['id']) }}"
+                                  enctype="multipart/form-data" class="row g-2 align-items-end">
+                                <div class="col-sm-6">
+                                    <input type="file" name="file" class="form-control form-control-sm" required>
+                                </div>
+                                <div class="col-sm-4">
+                                    <select name="kind" class="form-select form-select-sm">
+                                        {% for kind in attachment_kinds %}
+                                        <option value="{{ kind }}" {% if kind == 'invoice' %}selected{% endif %}>{{ kind | title }}</option>
+                                        {% endfor %}
+                                    </select>
+                                </div>
+                                <div class="col-sm-2 d-grid">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary">Attach</button>
+                                </div>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="text-center py-4 text-muted">
+            <small>No work logged yet. Add each contractor's work below and the project total follows.</small>
+        </div>
+        {% endif %}
+    </div>
+
+    <div class="card-footer bg-white">
+        <form method="POST" action="{{ url_for('project_work_create', id=project['id']) }}"
+              class="row g-2 align-items-end">
+            <div class="col-md-2">
+                <label class="form-label small text-muted mb-1">Date <span class="text-danger">*</span></label>
+                <input type="date" name="date_performed" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small text-muted mb-1">Contractor</label>
+                <select name="vendor_id" class="form-select form-select-sm">
+                    <option value="">{{ project['vendor_name'] or 'None' }}</option>
+                    {% for vendor in vendors %}
+                    <option value="{{ vendor['id'] }}">{{ vendor['name'] }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small text-muted mb-1">Work done</label>
+                <input type="text" name="description" class="form-control form-control-sm"
+                       placeholder="Unit and install">
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small text-muted mb-1">Amount</label>
+                <input type="number" step="0.01" min="0" name="amount" class="form-control form-control-sm">
+            </div>
+            <div class="col-md-2 d-grid">
+                <button type="submit" class="btn btn-sm btn-primary">
+                    <i class="bi bi-plus-lg me-1"></i>Add
+                </button>
+            </div>
+        </form>
     </div>
 </div>
 

@@ -120,8 +120,9 @@ INTERVAL_LABELS = dict(INTERVALS)
 
 ATTACHMENT_KINDS = attachment_store.KINDS
 # Record types that can hold files. Anything else is rejected outright rather
-# than trusted from the URL.
-ATTACHABLE = {'project': 'project_detail', 'maintenance': 'maintenance_detail'}
+# than trusted from the URL. A work entry has no page of its own, so files
+# attached to one send the browser back to the project that owns it.
+ATTACHABLE = ('project', 'maintenance', 'project_work')
 
 
 @app.context_processor
@@ -196,13 +197,36 @@ def owned_maintenance(id):
     ).fetchone()
 
 
+def owned_work(id):
+    return get_db().execute(
+        'SELECT * FROM project_work WHERE id = ? AND user_id = ?',
+        (id, current_user_id())
+    ).fetchone()
+
+
 def owned_entity(entity_type, entity_id):
-    """The project or maintenance item a file is being attached to."""
+    """The record a file is being attached to, or None if it is not yours."""
     if entity_type == 'project':
         return owned_project(entity_id)
     if entity_type == 'maintenance':
         return owned_maintenance(entity_id)
+    if entity_type == 'project_work':
+        return owned_work(entity_id)
     return None
+
+
+def attachment_return_url(entity_type, entity_id):
+    """Where to send the browser after attaching or removing a file."""
+    if entity_type == 'project':
+        return url_for('project_detail', id=entity_id)
+    if entity_type == 'maintenance':
+        return url_for('maintenance_detail', id=entity_id)
+    if entity_type == 'project_work':
+        # Work entries live inside their project's page.
+        work = owned_work(entity_id)
+        if work:
+            return url_for('project_detail', id=work['project_id']) + '#work'
+    return url_for('dashboard')
 
 
 def attachments_for(entity_type, entity_id):
@@ -430,12 +454,16 @@ def dashboard():
             (user_id,)
         ).fetchone()[0],
         'total_spend': db.execute(
-            "SELECT COALESCE(SUM(cost), 0) FROM project WHERE user_id = ? AND status != 'cancelled'",
+            '''SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+               JOIN project p ON w.project_id = p.id
+               WHERE w.user_id = ? AND p.status != 'cancelled' ''',
             (user_id,)
         ).fetchone()[0],
     }
     recent_projects = db.execute('''
-        SELECT p.*, pr.name as property_name, v.name as vendor_name
+        SELECT p.*, pr.name as property_name, v.name as vendor_name,
+            (SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+             WHERE w.project_id = p.id AND w.user_id = p.user_id) as actual_cost
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
@@ -443,7 +471,9 @@ def dashboard():
         ORDER BY p.updated_at DESC LIMIT 5
     ''', (user_id,)).fetchall()
     active_projects = db.execute('''
-        SELECT p.*, pr.name as property_name, v.name as vendor_name
+        SELECT p.*, pr.name as property_name, v.name as vendor_name,
+            (SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+             WHERE w.project_id = p.id AND w.user_id = p.user_id) as actual_cost
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
@@ -488,7 +518,11 @@ def property_list():
         SELECT pr.*,
             COUNT(pj.id) as project_count,
             SUM(CASE WHEN pj.status = 'in_progress' THEN 1 ELSE 0 END) as active_count,
-            COALESCE(SUM(pj.cost), 0) as total_spend
+            COALESCE((SELECT SUM(w.amount) FROM project_work w
+                      WHERE w.user_id = pr.user_id AND w.project_id IN (
+                          SELECT id FROM project WHERE property_id = pr.id
+                                                   AND user_id = pr.user_id)), 0)
+                as total_spend
         FROM property pr
         LEFT JOIN project pj ON pj.property_id = pr.id AND pj.user_id = pr.user_id
         WHERE pr.user_id = ?
@@ -533,7 +567,9 @@ def property_detail(id):
     if not prop:
         abort(404)
     projects = db.execute('''
-        SELECT p.*, v.name as vendor_name
+        SELECT p.*, v.name as vendor_name,
+            (SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+             WHERE w.project_id = p.id AND w.user_id = p.user_id) as actual_cost
         FROM project p
         LEFT JOIN vendor v ON p.vendor_id = v.id
         WHERE p.property_id = ? AND p.user_id = ?
@@ -564,7 +600,7 @@ def property_detail(id):
         ORDER BY m.active DESC,
             CASE WHEN m.next_due IS NULL THEN 1 ELSE 0 END, m.next_due, m.title
     ''', (id, user_id)).fetchall()
-    total_spend = sum(p['cost'] for p in projects if p['cost'])
+    total_spend = sum(p['actual_cost'] or 0 for p in projects)
     return render_template('properties/detail.html', prop=prop,
                            projects=projects, audit=audit,
                            maintenance=maintenance,
@@ -622,6 +658,10 @@ def property_delete(id):
         'SELECT id FROM project WHERE property_id = ? AND user_id = ?', (id, user_id))]
     child_maintenance = [r['id'] for r in db.execute(
         'SELECT id FROM maintenance WHERE property_id = ? AND user_id = ?', (id, user_id))]
+    child_work = [r['id'] for r in db.execute(
+        '''SELECT w.id FROM project_work w JOIN project p ON w.project_id = p.id
+           WHERE p.property_id = ? AND w.user_id = ?''', (id, user_id))]
+    purge_attachments(user_id, 'project_work', child_work)
     purge_attachments(user_id, 'project', child_projects)
     purge_attachments(user_id, 'maintenance', child_maintenance)
     db.execute('DELETE FROM property WHERE id = ? AND user_id = ?', (id, user_id))
@@ -742,7 +782,9 @@ def project_list():
     property_filter = request.args.get('property_id', '')
 
     query = '''
-        SELECT p.*, pr.name as property_name, v.name as vendor_name
+        SELECT p.*, pr.name as property_name, v.name as vendor_name,
+            (SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+             WHERE w.project_id = p.id AND w.user_id = p.user_id) as actual_cost
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
@@ -807,12 +849,6 @@ def project_form_input(user_id):
     if vendor_id is not None and not owned_vendor(vendor_id):
         return None, 'Select a valid vendor.'
 
-    cost_str = request.form.get('cost', '').strip()
-    try:
-        cost = float(cost_str) if cost_str else None
-    except ValueError:
-        return None, 'Cost must be a number.'
-
     status = request.form.get('status', 'planned')
     if status not in STATUSES:
         return None, 'Select a valid status.'
@@ -830,7 +866,6 @@ def project_form_input(user_id):
         'description': request.form.get('description', '').strip(),
         'category': category,
         'status': status,
-        'cost': cost,
         'date_start': request.form.get('date_start', '').strip() or None,
         'date_end': request.form.get('date_end', '').strip() or None,
         'priority': priority,
@@ -852,10 +887,10 @@ def project_create():
 
         cursor = db.execute(
             '''INSERT INTO project (user_id, property_id, vendor_id, title, description,
-               category, status, cost, date_start, date_end, priority, notes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+               category, status, date_start, date_end, priority, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
             (user_id, data['property_id'], data['vendor_id'], data['title'],
-             data['description'], data['category'], data['status'], data['cost'],
+             data['description'], data['category'], data['status'],
              data['date_start'], data['date_end'], data['priority'], data['notes'])
         )
         db.commit()
@@ -878,7 +913,9 @@ def project_detail(id):
     project = db.execute('''
         SELECT p.*, pr.name as property_name, pr.id as prop_id,
                v.name as vendor_name, v.phone as vendor_phone,
-               v.email as vendor_email
+               v.email as vendor_email,
+               (SELECT COALESCE(SUM(w.amount), 0) FROM project_work w
+             WHERE w.project_id = p.id AND w.user_id = p.user_id) as actual_cost
         FROM project p
         JOIN property pr ON p.property_id = pr.id
         LEFT JOIN vendor v ON p.vendor_id = v.id
@@ -891,7 +928,21 @@ def project_detail(id):
         WHERE user_id = ? AND entity_type = 'project' AND entity_id = ?
         ORDER BY timestamp DESC
     ''', (user_id, id)).fetchall()
+    work = db.execute('''
+        SELECT w.*, v.name as vendor_name
+        FROM project_work w
+        LEFT JOIN vendor v ON w.vendor_id = v.id
+        WHERE w.project_id = ? AND w.user_id = ?
+        ORDER BY w.date_performed DESC, w.id DESC
+    ''', (id, user_id)).fetchall()
+    work_files = {entry['id']: attachments_for('project_work', entry['id'])
+                  for entry in work}
+    vendors = db.execute(
+        'SELECT id, name FROM vendor WHERE user_id = ? ORDER BY name', (user_id,)
+    ).fetchall()
+
     return render_template('projects/detail.html', project=project, audit=audit,
+                           work=work, work_files=work_files, vendors=vendors,
                            files=attachments_for('project', id))
 
 
@@ -911,17 +962,17 @@ def project_edit(id):
                                    properties=properties, vendors=vendors)
 
         log_changes(user_id, 'project', id, project, new_data,
-                     ['title', 'description', 'category', 'status', 'cost',
+                     ['title', 'description', 'category', 'status',
                       'date_start', 'date_end', 'priority', 'notes',
                       'vendor_id', 'property_id'])
         db.execute(
             '''UPDATE project SET property_id=?, vendor_id=?, title=?,
-               description=?, category=?, status=?, cost=?, date_start=?,
+               description=?, category=?, status=?, date_start=?,
                date_end=?, priority=?, notes=?, updated_at=CURRENT_TIMESTAMP
                WHERE id=? AND user_id=?''',
             (new_data['property_id'], new_data['vendor_id'], new_data['title'],
              new_data['description'], new_data['category'], new_data['status'],
-             new_data['cost'], new_data['date_start'], new_data['date_end'],
+             new_data['date_start'], new_data['date_end'],
              new_data['priority'], new_data['notes'], id, user_id)
         )
         db.commit()
@@ -941,6 +992,10 @@ def project_delete(id):
     if not project:
         abort(404)
     property_id = project['property_id']
+    work_ids = [r['id'] for r in db.execute(
+        'SELECT id FROM project_work WHERE project_id = ? AND user_id = ?',
+        (id, user_id))]
+    purge_attachments(user_id, 'project_work', work_ids)
     purge_attachments(user_id, 'project', [id])
     db.execute('DELETE FROM project WHERE id = ? AND user_id = ?', (id, user_id))
     db.commit()
@@ -948,6 +1003,78 @@ def project_delete(id):
               summary=f'Project "{project["title"]}" deleted')
     flash(f'Project "{project["title"]}" deleted.', 'warning')
     return redirect(url_for('property_detail', id=property_id))
+
+
+@app.route('/projects/<int:id>/work', methods=['POST'])
+def project_work_create(id):
+    db = get_db()
+    user_id = current_user_id()
+    project = owned_project(id)
+    if not project:
+        abort(404)
+
+    back = redirect(url_for('project_detail', id=id) + '#work')
+    date_performed = request.form.get('date_performed', '').strip()
+    if not date_performed:
+        flash('A date is required to log work.', 'danger')
+        return back
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        flash('Select a valid vendor.', 'danger')
+        return back
+    # Falls back to the project's main contractor when left blank.
+    if vendor_id is None:
+        vendor_id = project['vendor_id']
+
+    amount_str = request.form.get('amount', '').strip()
+    try:
+        amount = float(amount_str) if amount_str else None
+    except ValueError:
+        flash('Amount must be a number.', 'danger')
+        return back
+
+    description = request.form.get('description', '').strip()
+    db.execute(
+        '''INSERT INTO project_work (user_id, project_id, vendor_id,
+           date_performed, amount, description, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?)''',
+        (user_id, id, vendor_id, date_performed, amount, description,
+         request.form.get('notes', '').strip())
+    )
+    db.commit()
+    log_audit(user_id, 'project', id, 'work_logged',
+              field_name='amount', new_value=amount,
+              summary=f'Work logged for {date_performed}'
+                      + (f': {description}' if description else ''))
+    flash('Work entry added.', 'success')
+    return back
+
+
+@app.route('/projects/<int:id>/work/<int:work_id>/delete', methods=['POST'])
+def project_work_delete(id, work_id):
+    db = get_db()
+    user_id = current_user_id()
+    if not owned_project(id):
+        abort(404)
+    entry = db.execute(
+        '''SELECT * FROM project_work
+           WHERE id = ? AND project_id = ? AND user_id = ?''',
+        (work_id, id, user_id)
+    ).fetchone()
+    if not entry:
+        abort(404)
+
+    # The entry's own files have no foreign key to it, so remove them here.
+    purge_attachments(user_id, 'project_work', [work_id])
+    db.execute('DELETE FROM project_work WHERE id = ? AND user_id = ?',
+               (work_id, user_id))
+    db.commit()
+    log_audit(user_id, 'project', id, 'work_deleted',
+              old_value=entry['amount'],
+              summary=f'Work entry of {entry["date_performed"]} deleted')
+    flash('Work entry deleted.', 'warning')
+    return redirect(url_for('project_detail', id=id) + '#work')
 
 
 @app.route('/projects/<int:id>/status', methods=['POST'])
@@ -1270,7 +1397,7 @@ def attachment_upload(entity_type, entity_id):
     if not parent:
         abort(404)
 
-    back = redirect(url_for(ATTACHABLE[entity_type], id=entity_id))
+    back = redirect(attachment_return_url(entity_type, entity_id))
     upload = request.files.get('file')
     if not upload or not upload.filename:
         flash('Choose a file to upload.', 'danger')
@@ -1347,10 +1474,7 @@ def attachment_delete(id):
               summary=f'Attachment "{row["filename"]}" removed')
     flash(f'Removed "{row["filename"]}".', 'warning')
 
-    endpoint = ATTACHABLE.get(row['entity_type'])
-    if not endpoint:
-        return redirect(url_for('dashboard'))
-    return redirect(url_for(endpoint, id=row['entity_id']))
+    return redirect(attachment_return_url(row['entity_type'], row['entity_id']))
 
 
 # --- Audit Log ---
