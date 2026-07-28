@@ -1005,6 +1005,37 @@ def project_delete(id):
     return redirect(url_for('property_detail', id=property_id))
 
 
+def work_form_input(project):
+    """Validate a work entry's fields, returning (data, error).
+
+    Used by both add and edit so the two cannot drift apart.
+    """
+    date_performed = request.form.get('date_performed', '').strip()
+    if not date_performed:
+        return None, 'A date is required to log work.'
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        return None, 'Select a valid vendor.'
+    # Blank falls back to the project's main contractor.
+    if vendor_id is None:
+        vendor_id = project['vendor_id']
+
+    amount_str = request.form.get('amount', '').strip()
+    try:
+        amount = float(amount_str) if amount_str else None
+    except ValueError:
+        return None, 'Amount must be a number.'
+
+    return {
+        'vendor_id': vendor_id,
+        'date_performed': date_performed,
+        'amount': amount,
+        'description': request.form.get('description', '').strip(),
+        'notes': request.form.get('notes', '').strip(),
+    }, None
+
+
 @app.route('/projects/<int:id>/work', methods=['POST'])
 def project_work_create(id):
     db = get_db()
@@ -1014,40 +1045,60 @@ def project_work_create(id):
         abort(404)
 
     back = redirect(url_for('project_detail', id=id) + '#work')
-    date_performed = request.form.get('date_performed', '').strip()
-    if not date_performed:
-        flash('A date is required to log work.', 'danger')
+    data, error = work_form_input(project)
+    if error:
+        flash(error, 'danger')
         return back
 
-    vendor_id = parse_int(request.form.get('vendor_id'))
-    if vendor_id is not None and not owned_vendor(vendor_id):
-        flash('Select a valid vendor.', 'danger')
-        return back
-    # Falls back to the project's main contractor when left blank.
-    if vendor_id is None:
-        vendor_id = project['vendor_id']
-
-    amount_str = request.form.get('amount', '').strip()
-    try:
-        amount = float(amount_str) if amount_str else None
-    except ValueError:
-        flash('Amount must be a number.', 'danger')
-        return back
-
-    description = request.form.get('description', '').strip()
     db.execute(
         '''INSERT INTO project_work (user_id, project_id, vendor_id,
            date_performed, amount, description, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (user_id, id, vendor_id, date_performed, amount, description,
-         request.form.get('notes', '').strip())
+        (user_id, id, data['vendor_id'], data['date_performed'], data['amount'],
+         data['description'], data['notes'])
     )
     db.commit()
     log_audit(user_id, 'project', id, 'work_logged',
-              field_name='amount', new_value=amount,
-              summary=f'Work logged for {date_performed}'
-                      + (f': {description}' if description else ''))
+              field_name='amount', new_value=data['amount'],
+              summary=f'Work logged for {data["date_performed"]}'
+                      + (f': {data["description"]}' if data['description'] else ''))
     flash('Work entry added.', 'success')
+    return back
+
+
+@app.route('/projects/<int:id>/work/<int:work_id>/edit', methods=['POST'])
+def project_work_edit(id, work_id):
+    db = get_db()
+    user_id = current_user_id()
+    project = owned_project(id)
+    if not project:
+        abort(404)
+    entry = db.execute(
+        '''SELECT * FROM project_work
+           WHERE id = ? AND project_id = ? AND user_id = ?''',
+        (work_id, id, user_id)
+    ).fetchone()
+    if not entry:
+        abort(404)
+
+    back = redirect(url_for('project_detail', id=id) + '#work')
+    data, error = work_form_input(project)
+    if error:
+        flash(error, 'danger')
+        return back
+
+    # Recorded against the project, so a corrected amount is visible in its
+    # history rather than changing the total with no trace.
+    log_changes(user_id, 'project', id, entry, data,
+                ['date_performed', 'amount', 'description', 'notes', 'vendor_id'])
+    db.execute(
+        '''UPDATE project_work SET vendor_id=?, date_performed=?, amount=?,
+           description=?, notes=? WHERE id=? AND user_id=?''',
+        (data['vendor_id'], data['date_performed'], data['amount'],
+         data['description'], data['notes'], work_id, user_id)
+    )
+    db.commit()
+    flash('Work entry updated.', 'success')
     return back
 
 
@@ -1314,6 +1365,72 @@ def maintenance_delete(id):
     return redirect(url_for('maintenance_list'))
 
 
+def visit_form_input(item):
+    """Validate a visit's fields, returning (data, error)."""
+    date_performed = request.form.get('date_performed', '').strip()
+    if not date_performed:
+        return None, 'A date is required to log a visit.'
+
+    vendor_id = parse_int(request.form.get('vendor_id'))
+    if vendor_id is not None and not owned_vendor(vendor_id):
+        return None, 'Select a valid vendor.'
+    # Blank falls back to the item's usual vendor.
+    if vendor_id is None:
+        vendor_id = item['vendor_id']
+
+    cost_str = request.form.get('cost', '').strip()
+    try:
+        cost = float(cost_str) if cost_str else None
+    except ValueError:
+        return None, 'Cost must be a number.'
+
+    return {
+        'vendor_id': vendor_id,
+        'date_performed': date_performed,
+        'cost': cost,
+        'notes': request.form.get('notes', '').strip(),
+    }, None
+
+
+@app.route('/maintenance/<int:id>/visits/<int:visit_id>/edit', methods=['POST'])
+def maintenance_visit_edit(id, visit_id):
+    db = get_db()
+    user_id = current_user_id()
+    item = owned_maintenance(id)
+    if not item:
+        abort(404)
+    visit = db.execute(
+        '''SELECT * FROM maintenance_visit
+           WHERE id = ? AND maintenance_id = ? AND user_id = ?''',
+        (visit_id, id, user_id)
+    ).fetchone()
+    if not visit:
+        abort(404)
+
+    back = redirect(url_for('maintenance_detail', id=id))
+    data, error = visit_form_input(item)
+    if error:
+        flash(error, 'danger')
+        return back
+
+    log_changes(user_id, 'maintenance', id, visit, data,
+                ['date_performed', 'cost', 'notes', 'vendor_id'])
+    db.execute(
+        '''UPDATE maintenance_visit SET vendor_id=?, date_performed=?, cost=?,
+           notes=? WHERE id=? AND user_id=?''',
+        (data['vendor_id'], data['date_performed'], data['cost'],
+         data['notes'], visit_id, user_id)
+    )
+    db.commit()
+    # Correcting a visit's date moves the schedule that was derived from it.
+    next_due = recompute_next_due(user_id, id)
+    if next_due:
+        flash(f'Visit updated. Next due {next_due}.', 'success')
+    else:
+        flash('Visit updated.', 'success')
+    return back
+
+
 @app.route('/maintenance/<int:id>/visits', methods=['POST'])
 def maintenance_visit_create(id):
     db = get_db()
@@ -1322,32 +1439,18 @@ def maintenance_visit_create(id):
     if not item:
         abort(404)
 
-    date_performed = request.form.get('date_performed', '').strip()
-    if not date_performed:
-        flash('A date is required to log a visit.', 'danger')
+    data, error = visit_form_input(item)
+    if error:
+        flash(error, 'danger')
         return redirect(url_for('maintenance_detail', id=id))
-
-    vendor_id = parse_int(request.form.get('vendor_id'))
-    if vendor_id is not None and not owned_vendor(vendor_id):
-        flash('Select a valid vendor.', 'danger')
-        return redirect(url_for('maintenance_detail', id=id))
-    # Falls back to the item's usual vendor when the form leaves it blank.
-    if vendor_id is None:
-        vendor_id = item['vendor_id']
-
-    cost_str = request.form.get('cost', '').strip()
-    try:
-        cost = float(cost_str) if cost_str else None
-    except ValueError:
-        flash('Cost must be a number.', 'danger')
-        return redirect(url_for('maintenance_detail', id=id))
+    date_performed = data['date_performed']
 
     db.execute(
         '''INSERT INTO maintenance_visit
            (user_id, maintenance_id, vendor_id, date_performed, cost, notes)
            VALUES (?, ?, ?, ?, ?, ?)''',
-        (user_id, id, vendor_id, date_performed, cost,
-         request.form.get('notes', '').strip())
+        (user_id, id, data['vendor_id'], date_performed, data['cost'],
+         data['notes'])
     )
     db.commit()
     next_due = recompute_next_due(user_id, id)
@@ -1454,6 +1557,40 @@ def attachment_download(id):
                          download_name=row['filename'])
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
+
+
+@app.route('/attachments/<int:id>/edit', methods=['POST'])
+def attachment_edit(id):
+    """Relabel a file. The bytes are immutable: replacing content means
+    uploading again, so only the label and display name can change."""
+    user_id = current_user_id()
+    db = get_db()
+    row = db.execute(
+        'SELECT * FROM attachment WHERE id = ? AND user_id = ?', (id, user_id)
+    ).fetchone()
+    if not row:
+        abort(404)
+
+    kind = request.form.get('kind', row['kind'])
+    if kind not in ATTACHMENT_KINDS:
+        kind = row['kind']
+    filename = request.form.get('filename', '').strip() or row['filename']
+    # The stored name is what is on disk; this is only what is shown and sent
+    # as the download name, so keep it a bare name.
+    filename = os.path.basename(filename)[:255]
+
+    db.execute(
+        'UPDATE attachment SET kind = ?, filename = ? WHERE id = ? AND user_id = ?',
+        (kind, filename, id, user_id)
+    )
+    db.commit()
+    if kind != row['kind'] or filename != row['filename']:
+        log_audit(user_id, row['entity_type'], row['entity_id'],
+                  'attachment_updated', old_value=f'{row["kind"]}/{row["filename"]}',
+                  new_value=f'{kind}/{filename}',
+                  summary=f'Attachment relabelled to "{filename}" ({kind})')
+        flash('Attachment updated.', 'success')
+    return redirect(attachment_return_url(row['entity_type'], row['entity_id']))
 
 
 @app.route('/attachments/<int:id>/delete', methods=['POST'])

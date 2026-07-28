@@ -76,13 +76,64 @@
                                 <td>{{ visit['vendor_name'] or '--' }}</td>
                                 <td>{{ visit['cost'] | currency }}</td>
                                 <td class="small text-muted">{{ visit['notes'] or '' }}</td>
-                                <td class="text-end">
-                                    <form method="POST"
+                                <td class="text-end text-nowrap">
+                                    <button class="btn btn-sm btn-outline-secondary" type="button"
+                                            data-bs-toggle="collapse" data-bs-target="#edit-visit-{{ visit['id'] }}"
+                                            title="Edit this visit">
+                                        <i class="bi bi-pencil"></i>
+                                    </button>
+                                    <form method="POST" class="d-inline"
                                           action="{{ url_for('maintenance_visit_delete', id=item['id'], visit_id=visit['id']) }}"
                                           data-confirm="Delete this visit?">
                                         <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete visit">
                                             <i class="bi bi-trash"></i>
                                         </button>
+                                    </form>
+                                </td>
+                            </tr>
+                            <tr class="collapse" id="edit-visit-{{ visit['id'] }}">
+                                <td colspan="5" class="bg-light">
+                                    <form method="POST"
+                                          action="{{ url_for('maintenance_visit_edit', id=item['id'], visit_id=visit['id']) }}"
+                                          class="row g-2 align-items-end">
+                                        <div class="col-md-3">
+                                            <label class="form-label small text-muted mb-1">Date</label>
+                                            <input type="date" name="date_performed" class="form-control form-control-sm"
+                                                   value="{{ visit['date_performed'] }}" required>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <label class="form-label small text-muted mb-1">Vendor</label>
+                                            <select name="vendor_id" class="form-select form-select-sm">
+                                                <option value="">{{ item['vendor_name'] or 'None' }}</option>
+                                                {% for vendor in vendors %}
+                                                <option value="{{ vendor['id'] }}"
+                                                    {% if visit['vendor_id'] == vendor['id'] %}selected{% endif %}>
+                                                    {{ vendor['name'] }}
+                                                </option>
+                                                {% endfor %}
+                                            </select>
+                                        </div>
+                                        <div class="col-md-2">
+                                            <label class="form-label small text-muted mb-1">Cost</label>
+                                            <input type="number" step="0.01" min="0" name="cost"
+                                                   class="form-control form-control-sm"
+                                                   value="{{ visit['cost'] if visit['cost'] is not none else '' }}">
+                                        </div>
+                                        <div class="col-md-2">
+                                            <label class="form-label small text-muted mb-1">Notes</label>
+                                            <input type="text" name="notes" class="form-control form-control-sm"
+                                                   value="{{ visit['notes'] or '' }}">
+                                        </div>
+                                        <div class="col-md-2 d-grid">
+                                            <button type="submit" class="btn btn-sm btn-success">
+                                                <i class="bi bi-check-lg me-1"></i>Save
+                                            </button>
+                                        </div>
+                                        <div class="col-12">
+                                            <small class="text-muted">
+                                                Changing the date moves the next due date, which follows the latest visit.
+                                            </small>
+                                        </div>
                                     </form>
                                 </td>
                             </tr>

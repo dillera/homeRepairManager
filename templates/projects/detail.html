@@ -188,13 +188,64 @@
                                 {% if entry_files %}<span class="ms-1">{{ entry_files | length }}</span>{% endif %}
                             </button>
                         </td>
-                        <td class="text-end">
-                            <form method="POST"
+                        <td class="text-end text-nowrap">
+                            <button class="btn btn-sm btn-outline-secondary" type="button"
+                                    data-bs-toggle="collapse" data-bs-target="#edit-work-{{ entry['id'] }}"
+                                    title="Edit this entry">
+                                <i class="bi bi-pencil"></i>
+                            </button>
+                            <form method="POST" class="d-inline"
                                   action="{{ url_for('project_work_delete', id=project['id'], work_id=entry['id']) }}"
                                   data-confirm="Delete this work entry and any files attached to it?">
                                 <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete entry">
                                     <i class="bi bi-trash"></i>
                                 </button>
+                            </form>
+                        </td>
+                    </tr>
+                    <tr class="collapse" id="edit-work-{{ entry['id'] }}">
+                        <td colspan="6" class="bg-light">
+                            <form method="POST"
+                                  action="{{ url_for('project_work_edit', id=project['id'], work_id=entry['id']) }}"
+                                  class="row g-2 align-items-end">
+                                <div class="col-md-2">
+                                    <label class="form-label small text-muted mb-1">Date</label>
+                                    <input type="date" name="date_performed" class="form-control form-control-sm"
+                                           value="{{ entry['date_performed'] }}" required>
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="form-label small text-muted mb-1">Contractor</label>
+                                    <select name="vendor_id" class="form-select form-select-sm">
+                                        <option value="">{{ project['vendor_name'] or 'None' }}</option>
+                                        {% for vendor in vendors %}
+                                        <option value="{{ vendor['id'] }}"
+                                            {% if entry['vendor_id'] == vendor['id'] %}selected{% endif %}>
+                                            {{ vendor['name'] }}
+                                        </option>
+                                        {% endfor %}
+                                    </select>
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="form-label small text-muted mb-1">Work done</label>
+                                    <input type="text" name="description" class="form-control form-control-sm"
+                                           value="{{ entry['description'] or '' }}">
+                                </div>
+                                <div class="col-md-2">
+                                    <label class="form-label small text-muted mb-1">Amount</label>
+                                    <input type="number" step="0.01" min="0" name="amount"
+                                           class="form-control form-control-sm"
+                                           value="{{ entry['amount'] if entry['amount'] is not none else '' }}">
+                                </div>
+                                <div class="col-md-2 d-grid">
+                                    <button type="submit" class="btn btn-sm btn-success">
+                                        <i class="bi bi-check-lg me-1"></i>Save
+                                    </button>
+                                </div>
+                                <div class="col-12">
+                                    <label class="form-label small text-muted mb-1">Notes</label>
+                                    <input type="text" name="notes" class="form-control form-control-sm"
+                                           value="{{ entry['notes'] or '' }}">
+                                </div>
                             </form>
                         </td>
                     </tr>
@@ -210,10 +261,24 @@
                                         <span class="badge bg-secondary ms-1">{{ file['kind'] | title }}</span>
                                         <small class="text-muted ms-1">{{ human_size(file['size_bytes']) }}</small>
                                     </a>
-                                    <form method="POST" action="{{ url_for('attachment_delete', id=file['id']) }}"
-                                          data-confirm="Remove this file?">
-                                        <button type="submit" class="btn btn-sm btn-link text-danger p-0">Remove</button>
-                                    </form>
+                                    <span class="d-flex gap-2 align-items-center">
+                                        <form method="POST" action="{{ url_for('attachment_edit', id=file['id']) }}"
+                                              class="d-flex gap-1 align-items-center">
+                                            <select name="kind" class="form-select form-select-sm py-0"
+                                                    style="width:auto">
+                                                {% for kind in attachment_kinds %}
+                                                <option value="{{ kind }}" {% if kind == file['kind'] %}selected{% endif %}>
+                                                    {{ kind | title }}
+                                                </option>
+                                                {% endfor %}
+                                            </select>
+                                            <button type="submit" class="btn btn-sm btn-link p-0">Save</button>
+                                        </form>
+                                        <form method="POST" action="{{ url_for('attachment_delete', id=file['id']) }}"
+                                              data-confirm="Remove this file?">
+                                            <button type="submit" class="btn btn-sm btn-link text-danger p-0">Remove</button>
+                                        </form>
+                                    </span>
                                 </li>
                                 {% endfor %}
                             </ul>
